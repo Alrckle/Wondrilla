@@ -648,240 +648,6 @@ async function handleApi(request, response, requestUrl) {
     }
 
     if (request.method === "GET" && requestUrl.pathname === "/api/paypal/config") {
-        sendJson(response, 200, {
-            ok: true,
-            clientId: process.env.PAYPAL_CLIENT_ID || ""
-        });
-        return;
-    }
-
-    if (request.method === "GET" && requestUrl.pathname === "/api/razorpay/config") {
-        sendJson(response, 200, {
-            ok: true,
-            keyId: process.env.RAZORPAY_KEY_ID || ""
-        });
-        return;
-    }
-
-    if (request.method === "POST" && requestUrl.pathname === "/api/razorpay/create-order") {
-        const body = await readJsonBody(request);
-        const userId = String(body.userId || "").trim();
-        const plan = String(body.plan || "pro").trim().toLowerCase();
-        const billing = String(body.billing || "monthly").trim().toLowerCase();
-
-        if (!userId) {
-            sendJson(response, 400, { ok: false, error: "User must be logged in to create a payment order." });
-            return;
-        }
-
-        let amountInr = 1999;
-        if (plan === "pro") {
-            amountInr = billing === "yearly" ? 1599 : 1999;
-        } else if (plan === "studio") {
-            amountInr = billing === "yearly" ? 5199 : 6499;
-        }
-
-        const amountPaise = amountInr * 100;
-        const receipt = `rcpt_${Date.now()}`;
-
-        try {
-            const order = await createRazorpayOrder(amountPaise, receipt, { userId, plan, billing });
-            sendJson(response, 200, {
-                ok: true,
-                orderId: order.id,
-                amount: order.amount,
-                currency: order.currency,
-                keyId: process.env.RAZORPAY_KEY_ID
-            });
-        } catch (err) {
-            console.error("Razorpay Order Creation Error:", err);
-            sendJson(response, 500, { ok: false, error: err.message });
-        }
-        return;
-    }
-
-    if (request.method === "POST" && requestUrl.pathname === "/api/razorpay/verify-payment") {
-        const body = await readJsonBody(request);
-        const userId = String(body.userId || "").trim();
-        const plan = String(body.plan || "pro").trim().toLowerCase();
-        const billing = String(body.billing || "monthly").trim().toLowerCase();
-        const razorpay_order_id = String(body.razorpay_order_id || "").trim();
-        const razorpay_payment_id = String(body.razorpay_payment_id || "").trim();
-        const razorpay_signature = String(body.razorpay_signature || "").trim();
-
-        if (!userId) {
-            sendJson(response, 400, { ok: false, error: "User must be logged in to verify payment." });
-            return;
-        }
-
-        if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
-            sendJson(response, 400, { ok: false, error: "Missing Razorpay payment parameters." });
-            return;
-        }
-
-        const isValid = verifyRazorpaySignature(razorpay_order_id, razorpay_payment_id, razorpay_signature);
-        if (!isValid) {
-            sendJson(response, 400, { ok: false, error: "Invalid Razorpay payment signature." });
-            return;
-        }
-
-        if (!supabase) {
-            sendJson(response, 200, {
-                ok: true,
-                user: { user_id: userId, plan, messages_used: 0 }
-            });
-            return;
-        }
-
-        try {
-            const { data: user, error } = await supabase
-                .from("wondrilla_users")
-                .update({ plan, updated_at: new Date().toISOString() })
-                .eq("user_id", userId)
-                .select()
-                .single();
-
-            if (error) throw error;
-
-            if (user && user.email && plan !== "free") {
-                sendUpgradeEmail(user.email, plan, billing).catch(console.error);
-            }
-
-            sendJson(response, 200, { ok: true, user });
-        } catch (err) {
-            sendJson(response, 500, { ok: false, error: err.message });
-        }
-        return;
-    }
-
-    if (request.method === "GET" && requestUrl.pathname === "/api/user") {
-        const userId = requestUrl.searchParams.get("userId");
-        const emailVal = requestUrl.searchParams.get("email") ? decodeURIComponent(requestUrl.searchParams.get("email")).trim() : null;
-        if (!userId && !emailVal) {
-            sendJson(response, 400, { ok: false, error: "userId or email is required." });
-            return;
-        }
-
-        if (!supabase) {
-            sendJson(response, 200, {
-                ok: true,
-                user: { user_id: userId || "guest", plan: "free", messages_used: 0 }
-            });
-            return;
-        }
-
-        try {
-            let user = null;
-
-            // 1. Look up by email first if email is provided
-            if (emailVal) {
-                const { data: byEmail } = await supabase
-                    .from("wondrilla_users")
-                    .select("*")
-                    .eq("email", emailVal)
-                    .order("created_at", { ascending: true });
-                if (byEmail && byEmail.length > 0) {
-                    user = byEmail.find(u => u.plan === "pro" || u.plan === "studio") || byEmail[0];
-                }
-            }
-
-            // 2. If no user found by email, look up by userId
-            if (!user && userId) {
-                const { data: byId } = await supabase
-                    .from("wondrilla_users")
-                    .select("*")
-                    .eq("user_id", userId)
-                    .order("created_at", { ascending: true });
-                if (byId && byId.length > 0) user = byId[0];
-            }
-
-            // 3. Create a new user record if none found
-            if (!user) {
-                const effectiveId = (userId && !userId.startsWith("user_")) ? userId : crypto.randomUUID();
-                const { data: newUser, error: insertError } = await supabase
-                    .from("wondrilla_users")
-                    .insert([{ user_id: effectiveId, email: emailVal, plan: "free", messages_used: 0 }])
-                    .select()
-                    .single();
-
-                if (!insertError && newUser) {
-                    user = newUser;
-                    if (emailVal) sendWelcomeEmail(emailVal).catch(console.error);
-                } else if (insertError) {
-                    throw insertError;
-                }
-            }
-
-            sendJson(response, 200, { ok: true, user });
-        } catch (err) {
-            sendJson(response, 500, { ok: false, error: err.message });
-        }
-        return;
-    }
-
-    if (request.method === "POST" && requestUrl.pathname === "/api/upgrade") {
-        const body = await readJsonBody(request);
-        const userId = String(body.userId || "").trim();
-        const plan = String(body.plan || "free").trim().toLowerCase();
-        const billing = String(body.billing || "monthly").trim().toLowerCase();
-        const paypalOrderId = String(body.paypalOrderId || "").trim();
-
-        if (!userId) {
-            sendJson(response, 400, { ok: false, error: "userId is required." });
-            return;
-        }
-
-        if (plan !== "free") {
-            if (!paypalOrderId) {
-                sendJson(response, 400, { ok: false, error: "paypalOrderId is required for paid plans." });
-                return;
-            }
-
-            let expectedPrice = "0.00";
-            if (plan === "pro") {
-                expectedPrice = billing === "yearly" ? "19.00" : "24.00";
-            } else if (plan === "studio") {
-                expectedPrice = billing === "yearly" ? "63.00" : "79.00";
-            }
-            
-            try {
-                await verifyPayPalPayment(paypalOrderId, expectedPrice);
-            } catch (payError) {
-                sendJson(response, 400, { ok: false, error: `Payment verification failed: ${payError.message}` });
-                return;
-            }
-        }
-
-        if (!supabase) {
-            sendJson(response, 200, {
-                ok: true,
-                user: { user_id: userId, plan, messages_used: 0 }
-            });
-            return;
-        }
-
-        try {
-            const { data: user, error } = await supabase
-                .from("wondrilla_users")
-                .update({ plan, updated_at: new Date().toISOString() })
-                .eq("user_id", userId)
-                .select()
-                .single();
-
-            if (error) throw error;
-
-            if (user && user.email && plan !== "free") {
-                sendUpgradeEmail(user.email, plan, billing).catch(console.error);
-            }
-
-            sendJson(response, 200, { ok: true, user });
-        } catch (err) {
-            sendJson(response, 500, { ok: false, error: err.message });
-        }
-        return;
-    }
-
-    if (request.method === "GET" && requestUrl.pathname === "/api/paypal/config") {
         const clientId = process.env.PAYPAL_CLIENT_ID || "";
         if (!clientId) {
             sendJson(response, 400, { ok: false, error: "PayPal Client ID not configured" });
@@ -900,18 +666,26 @@ async function handleApi(request, response, requestUrl) {
         return;
     }
 
+    if (request.method === "GET" && requestUrl.pathname === "/api/razorpay/config") {
+        sendJson(response, 200, {
+            ok: true,
+            keyId: process.env.RAZORPAY_KEY_ID || ""
+        });
+        return;
+    }
+
     if (request.method === "POST" && requestUrl.pathname === "/api/paypal/webhook") {
         try {
             const body = await readJsonBody(request);
             const eventType = body.event_type || "";
             const resource = body.resource || {};
-            
+
             console.log(`[PayPal Webhook Received] Event: ${eventType}`, resource.id || "");
 
             if (eventType === "BILLING.SUBSCRIPTION.ACTIVATED" || eventType === "PAYMENT.SALE.COMPLETED") {
                 const customId = resource.custom_id || resource.custom || resource.subscriber?.custom_id || "";
                 const planId = resource.plan_id || "";
-                
+
                 let detectedPlan = "pro";
                 if (planId === process.env.PAYPAL_PLAN_STUDIO || planId === process.env.PAYPAL_PLAN_STUDIO_YEARLY) {
                     detectedPlan = "studio";
@@ -1123,7 +897,10 @@ async function handleApi(request, response, requestUrl) {
         }
 
         if (!supabase) {
-            sendJson(response, 200, { ok: true, user: { user_id: userId, plan, messages_used: 0 } });
+            sendJson(response, 200, {
+                ok: true,
+                user: { user_id: userId, plan, messages_used: 0 }
+            });
             return;
         }
 
@@ -1137,7 +914,86 @@ async function handleApi(request, response, requestUrl) {
 
             if (error) throw error;
 
-            if (user && user.email) {
+            if (user && user.email && plan !== "free") {
+                sendUpgradeEmail(user.email, plan, billing).catch(console.error);
+            }
+
+            sendJson(response, 200, { ok: true, user });
+        } catch (err) {
+            sendJson(response, 500, { ok: false, error: err.message });
+        }
+        return;
+    }
+
+    if (request.method === "GET" && requestUrl.pathname === "/api/user") {
+        const userId = requestUrl.searchParams.get("userId") ? requestUrl.searchParams.get("userId").trim() : null;
+        const emailVal = requestUrl.searchParams.get("email") ? decodeURIComponent(requestUrl.searchParams.get("email")).trim().toLowerCase() : null;
+        if (!userId && !emailVal) {
+            sendJson(response, 400, { ok: false, error: "userId or email is required." });
+            return;
+        }
+
+        try {
+            const user = await ensureUserRecord(userId, emailVal);
+            sendJson(response, 200, { ok: true, user });
+        } catch (err) {
+            sendJson(response, 500, { ok: false, error: err.message });
+        }
+        return;
+    }
+
+    if (request.method === "POST" && requestUrl.pathname === "/api/upgrade") {
+        const body = await readJsonBody(request);
+        const userId = String(body.userId || "").trim();
+        const plan = String(body.plan || "free").trim().toLowerCase();
+        const billing = String(body.billing || "monthly").trim().toLowerCase();
+        const paypalOrderId = String(body.paypalOrderId || "").trim();
+
+        if (!userId) {
+            sendJson(response, 400, { ok: false, error: "userId is required." });
+            return;
+        }
+
+        if (plan !== "free") {
+            if (!paypalOrderId) {
+                sendJson(response, 400, { ok: false, error: "paypalOrderId is required for paid plans." });
+                return;
+            }
+
+            let expectedPrice = "0.00";
+            if (plan === "pro") {
+                expectedPrice = billing === "yearly" ? "19.00" : "24.00";
+            } else if (plan === "studio") {
+                expectedPrice = billing === "yearly" ? "63.00" : "79.00";
+            }
+            
+            try {
+                await verifyPayPalPayment(paypalOrderId, expectedPrice);
+            } catch (payError) {
+                sendJson(response, 400, { ok: false, error: `Payment verification failed: ${payError.message}` });
+                return;
+            }
+        }
+
+        if (!supabase) {
+            sendJson(response, 200, {
+                ok: true,
+                user: { user_id: userId, plan, messages_used: 0 }
+            });
+            return;
+        }
+
+        try {
+            const { data: user, error } = await supabase
+                .from("wondrilla_users")
+                .update({ plan, updated_at: new Date().toISOString() })
+                .eq("user_id", userId)
+                .select()
+                .single();
+
+            if (error) throw error;
+
+            if (user && user.email && plan !== "free") {
                 sendUpgradeEmail(user.email, plan, billing).catch(console.error);
             }
 
@@ -1150,13 +1006,21 @@ async function handleApi(request, response, requestUrl) {
 
     if (request.method === "POST" && requestUrl.pathname === "/api/user/personalization") {
         const body = await readJsonBody(request);
-        const userId = String(body.userId || "").trim();
-        const about = String(body.about || "");
-        const responseVal = String(body.response || "");
-        const enabledVal = body.enabled !== false;
+        let userId = String(body.userId || "").trim();
+        const emailVal = body.email ? String(body.email).trim().toLowerCase() : null;
+        const about = body.about !== undefined ? String(body.about || "").slice(0, 4000) : undefined;
+        const responseVal = body.response !== undefined ? String(body.response || "").slice(0, 4000) : undefined;
+        const enabledVal = body.enabled !== undefined ? body.enabled !== false : undefined;
+        const displayName = body.displayName !== undefined ? String(body.displayName || "").trim().slice(0, 120) : undefined;
+        const responseStyle = body.responseStyle !== undefined ? String(body.responseStyle || "default").trim().slice(0, 40) : undefined;
+        const memoryEnabled = body.memoryEnabled !== undefined ? body.memoryEnabled !== false : undefined;
+        const preferredModel = body.preferredModel !== undefined ? String(body.preferredModel || "auto").trim().slice(0, 40) : undefined;
+        const memories = Array.isArray(body.memories)
+            ? body.memories.map((m) => String(m || "").trim().slice(0, 300)).filter(Boolean).slice(0, 50)
+            : undefined;
 
-        if (!userId) {
-            sendJson(response, 400, { ok: false, error: "userId is required." });
+        if (!userId && !emailVal) {
+            sendJson(response, 400, { ok: false, error: "userId or email is required." });
             return;
         }
 
@@ -1166,20 +1030,27 @@ async function handleApi(request, response, requestUrl) {
         }
 
         try {
+            const ensured = await ensureUserRecord(userId, emailVal);
+            const targetUserId = ensured?.user_id || userId;
+            const updateFields = { updated_at: new Date().toISOString() };
+            if (about !== undefined) updateFields.custom_instructions_about = about;
+            if (responseVal !== undefined) updateFields.custom_instructions_response = responseVal;
+            if (enabledVal !== undefined) updateFields.custom_instructions_enabled = enabledVal;
+            if (displayName !== undefined) updateFields.display_name = displayName || null;
+            if (responseStyle !== undefined) updateFields.response_style = responseStyle || "default";
+            if (memories !== undefined) updateFields.memories_json = memories;
+            if (memoryEnabled !== undefined) updateFields.memory_enabled = memoryEnabled;
+            if (preferredModel !== undefined) updateFields.preferred_model = preferredModel;
+
             const { data: user, error } = await supabase
                 .from("wondrilla_users")
-                .update({
-                    custom_instructions_about: about,
-                    custom_instructions_response: responseVal,
-                    custom_instructions_enabled: enabledVal,
-                    updated_at: new Date().toISOString()
-                })
-                .eq("user_id", userId)
+                .update(updateFields)
+                .eq("user_id", targetUserId)
                 .select()
-                .single();
+                .maybeSingle();
 
             if (error) throw error;
-            sendJson(response, 200, { ok: true, user });
+            sendJson(response, 200, { ok: true, user: user || ensured });
         } catch (err) {
             sendJson(response, 500, { ok: false, error: err.message });
         }
@@ -1188,8 +1059,9 @@ async function handleApi(request, response, requestUrl) {
 
     if (request.method === "POST" && requestUrl.pathname === "/api/messages/clear") {
         const body = await readJsonBody(request);
-        const userId = String(body.userId || "").trim();
-        if (!userId) {
+        let userId = String(body.userId || "").trim();
+        const emailVal = body.email ? String(body.email).trim().toLowerCase() : null;
+        if (!userId && !emailVal) {
             sendJson(response, 400, { ok: false, error: "userId is required." });
             return;
         }
@@ -1200,12 +1072,22 @@ async function handleApi(request, response, requestUrl) {
         }
 
         try {
-            const { error } = await supabase
+            if (emailVal) {
+                const matched = await findUserByEmail(emailVal);
+                if (matched?.user_id) userId = matched.user_id;
+            }
+            const { error: msgError } = await supabase
                 .from("wondrilla_messages")
                 .delete()
                 .eq("user_id", userId);
+            if (msgError) throw msgError;
 
-            if (error) throw error;
+            const { error: convError } = await supabase
+                .from("wondrilla_conversations")
+                .delete()
+                .eq("user_id", userId);
+            if (convError) throw convError;
+
             sendJson(response, 200, { ok: true });
         } catch (err) {
             sendJson(response, 500, { ok: false, error: err.message });
@@ -1215,8 +1097,9 @@ async function handleApi(request, response, requestUrl) {
 
     if (request.method === "POST" && requestUrl.pathname === "/api/user/delete") {
         const body = await readJsonBody(request);
-        const userId = String(body.userId || "").trim();
-        if (!userId) {
+        let userId = String(body.userId || "").trim();
+        const emailVal = body.email ? String(body.email).trim().toLowerCase() : null;
+        if (!userId && !emailVal) {
             sendJson(response, 400, { ok: false, error: "userId is required." });
             return;
         }
@@ -1227,28 +1110,31 @@ async function handleApi(request, response, requestUrl) {
         }
 
         try {
-            // Fetch user to get email first
+            if (emailVal) {
+                const matched = await findUserByEmail(emailVal);
+                if (matched?.user_id) userId = matched.user_id;
+            }
             const { data: userRow } = await supabase
                 .from("wondrilla_users")
                 .select("email")
                 .eq("user_id", userId)
-                .single();
+                .maybeSingle();
 
-            // Delete messages first
             const { error: msgError } = await supabase
                 .from("wondrilla_messages")
                 .delete()
                 .eq("user_id", userId);
             if (msgError) throw msgError;
 
-            // Delete user profile
+            await supabase.from("wondrilla_conversations").delete().eq("user_id", userId);
+            await supabase.from("wondrilla_generated_images").delete().eq("user_id", userId);
+
             const { error: userError } = await supabase
                 .from("wondrilla_users")
                 .delete()
                 .eq("user_id", userId);
             if (userError) throw userError;
 
-            // Trigger goodbye email if they had an email address
             if (userRow && userRow.email) {
                 sendGoodbyeEmail(userRow.email).catch(console.error);
             }
@@ -1462,10 +1348,13 @@ async function handleApi(request, response, requestUrl) {
 
     if (request.method === "DELETE" && requestUrl.pathname === "/api/conversations") {
         const body = await readJsonBody(request);
-        const userId = String(body.userId || "").trim();
-        const conversationId = String(body.conversationId || "").trim();
-        if (!userId) {
-            sendJson(response, 400, { ok: false, error: "userId is required." });
+        let userId = String(body.userId || requestUrl.searchParams.get("userId") || "").trim();
+        const emailVal = (body.email || requestUrl.searchParams.get("email"))
+            ? String(body.email || requestUrl.searchParams.get("email")).trim().toLowerCase()
+            : null;
+        const conversationId = String(body.conversationId || requestUrl.searchParams.get("conversationId") || "").trim();
+        if (!userId && !emailVal) {
+            sendJson(response, 400, { ok: false, error: "userId or email is required." });
             return;
         }
         if (!supabase) {
@@ -1473,6 +1362,10 @@ async function handleApi(request, response, requestUrl) {
             return;
         }
         try {
+            if (emailVal) {
+                const matched = await findUserByEmail(emailVal);
+                if (matched?.user_id) userId = matched.user_id;
+            }
             if (conversationId) {
                 await supabase.from("wondrilla_messages").delete().eq("user_id", userId).eq("conversation_id", conversationId);
                 await supabase.from("wondrilla_conversations").delete().eq("user_id", userId).eq("id", conversationId);
@@ -1577,7 +1470,7 @@ async function handleApi(request, response, requestUrl) {
             await srv.start();
 
             // Save locally
-            const localPath = path.join(process.cwd(), "mcp_config.json");
+            const localPath = path.join(rootDir, "mcp_config.json");
             let localConfig = { mcpServers: {} };
             if (existsSync(localPath)) {
                 try {
@@ -1605,7 +1498,7 @@ async function handleApi(request, response, requestUrl) {
                 activeMcpServers.delete(name);
             }
 
-            const localPath = path.join(process.cwd(), "mcp_config.json");
+            const localPath = path.join(rootDir, "mcp_config.json");
             if (existsSync(localPath)) {
                 try {
                     const localConfig = JSON.parse(readFileSync(localPath, "utf8"));
@@ -1655,36 +1548,38 @@ async function handleApi(request, response, requestUrl) {
 
         let userPlan = "free";
         let messagesUsed = 0;
+        let userRecord = null;
 
-        if (supabase) {
+        if (supabase && (userId || email)) {
             try {
-                if (email) {
-                    const { data: uList } = await supabase
-                        .from("wondrilla_users")
-                        .select("*")
-                        .eq("email", email)
-                        .order("created_at", { ascending: false });
-                    if (uList && uList.length > 0) {
-                        const matchedUser = uList.find(u => u.plan === "pro" || u.plan === "studio") || uList[0];
-                        if (matchedUser) {
-                            userId = matchedUser.user_id;
-                            userPlan = matchedUser.plan || "free";
-                            messagesUsed = matchedUser.messages_used || 0;
-                        }
-                    }
-                } else if (userId) {
-                    const { data: user } = await supabase
-                        .from("wondrilla_users")
-                        .select("*")
-                        .eq("user_id", userId)
-                        .maybeSingle();
-                    if (user) {
-                        userPlan = user.plan || "free";
-                        messagesUsed = user.messages_used || 0;
-                    }
+                userRecord = await ensureUserRecord(userId, email);
+                if (userRecord) {
+                    userId = userRecord.user_id;
+                    userPlan = userRecord.plan || "free";
+                    messagesUsed = userRecord.messages_used || 0;
                 }
             } catch (err) {
-                console.error("Failed to query user profile:", err);
+                console.error("Failed to query or create user profile:", err);
+            }
+        }
+
+        // Hydrate personalization / style / memories from DB when client did not explicitly override
+        if (userRecord) {
+            if (!body.customInstructions && userRecord.custom_instructions_enabled !== false) {
+                body.customInstructions = {
+                    enabled: userRecord.custom_instructions_enabled !== false,
+                    about: userRecord.custom_instructions_about || "",
+                    response: userRecord.custom_instructions_response || ""
+                };
+            }
+            if (!body.responseStyle && userRecord.response_style) {
+                body.responseStyle = userRecord.response_style;
+            }
+            if (!Array.isArray(body.memories) && userRecord.memory_enabled !== false && Array.isArray(userRecord.memories_json)) {
+                body.memories = userRecord.memories_json;
+            }
+            if (!body.displayName && userRecord.display_name) {
+                body.displayName = userRecord.display_name;
             }
         }
 
@@ -1701,7 +1596,7 @@ async function handleApi(request, response, requestUrl) {
                     await supabase.from("wondrilla_conversations").upsert([{
                         id: String(body.conversationId),
                         user_id: userId,
-                        title: String(body.conversationTitle || prompt.slice(0, 40) || "New conversation"),
+                        title: String(body.conversationTitle || prompt.slice(0, 60) || "New conversation"),
                         updated_at: new Date().toISOString()
                     }], { onConflict: "id" });
                 }
@@ -1718,12 +1613,22 @@ async function handleApi(request, response, requestUrl) {
         }
 
         if (body.compare) {
-            const compareIds = ["claude", "chatgpt", "deepseek"];
+            const validCompareIds = Object.keys(providerConfig);
+            let compareIds = ["claude", "chatgpt", "deepseek"];
+            if (Array.isArray(body.compareModels) && body.compareModels.length > 0) {
+                const picked = [...new Set(
+                    body.compareModels
+                        .map((id) => String(id || "").trim())
+                        .filter((id) => validCompareIds.includes(id))
+                )].slice(0, 3);
+                if (picked.length > 0) compareIds = picked;
+            }
+
             const answers = await Promise.all(
                 compareIds.map((providerId) => answerWithProvider(providerId, prompt, body))
             );
 
-            const increment = 3;
+            const increment = compareIds.length;
             const updatedUsed = messagesUsed + increment;
 
             if (supabase && userId) {
@@ -1797,12 +1702,15 @@ async function handleApi(request, response, requestUrl) {
                             console.warn("Cloudinary upload fallback to direct URL:", cErr.message);
                         }
 
-                        await supabase.from("wondrilla_generated_images").insert([{
+                        const { error: imgInsertErr } = await supabase.from("wondrilla_generated_images").insert([{
                             user_id: userId,
                             prompt: imgAlt,
                             image_url: finalUrl,
                             created_at: new Date().toISOString()
-                        }]).catch((err) => console.error("Failed to insert into wondrilla_generated_images:", err));
+                        }]);
+                        if (imgInsertErr) {
+                            console.error("Failed to insert into wondrilla_generated_images:", imgInsertErr);
+                        }
                     }
                 }
             } catch (err) {
@@ -1823,11 +1731,15 @@ async function handleApi(request, response, requestUrl) {
 
 function isImageRequest(prompt) {
     if (!prompt) return false;
-    const lower = prompt.toLowerCase();
-    const actionWords = /\b(generate|create|draw|make|show|paint|produce|build|render|design)\b/i;
-    const objectWords = /\b(image|picture|photo|illustration|drawing|art|portrait|wallpaper|scene|avatar|banner|logo|lion|man|cat|dog|person|car|landscape)\b/i;
-    const directPattern = /\b(image of|photo of|picture of|drawing of|illustration of|portrait of|paint a|draw a|generate a|generate an image|create an image|make an image|image AI|lion|banao|image banao|photo banao|pic banao)\b/i;
-    return directPattern.test(lower) || (actionWords.test(lower) && objectWords.test(lower));
+    const trimmed = prompt.trim();
+    if (trimmed.length > 500) return false;
+    const visualNoun = "(?:image|picture|photo|photograph|illustration|drawing|artwork|art|portrait|wallpaper|avatar|banner|logo|poster|sketch|painting|icon|tasveer|chitra|pic)";
+    const actionVerb = "(?:generate|create|draw|make|paint|render|design|sketch|banao|banaye|dikhao)";
+    const explicitVerbVisual = new RegExp(`\\b${actionVerb}\\s+(?:an?\\s+|me\\s+an?\\s+|ek\\s+)?(?:[a-z0-9-]+\\s+){0,2}${visualNoun}\\b`, "i");
+    const hindiVisualVerb = new RegExp(`\\b${visualNoun}\\s+(?:banao|banaye|generate\\s+karo|create\\s+karo)\\b`, "i");
+    const directPrefix = new RegExp(`^(?:please\\s+|can you\\s+|could you\\s+)?(?:draw|paint|sketch)\\s+(?:an?|me)\\s+`, "i");
+    const ofPattern = new RegExp(`^(?:please\\s+)?(?:show|give|make)\\s+me\\s+(?:an?\\s+)?${visualNoun}\\s+of\\b`, "i");
+    return explicitVerbVisual.test(trimmed) || hindiVisualVerb.test(trimmed) || directPrefix.test(trimmed) || ofPattern.test(trimmed);
 }
 
 function extractImagePrompt(prompt) {
@@ -1871,7 +1783,9 @@ async function answerWithProvider(providerId, prompt, body, requestedModel = pro
 
     try {
         const augmentedPrompt = buildProviderPrompt(prompt, body);
-        const text = await callProvider(providerId, augmentedPrompt, conversationHistory);
+        const text = await callProvider(providerId, augmentedPrompt, conversationHistory, {
+            file: body.file || null
+        });
 
         return {
             mode: "live",
@@ -1896,6 +1810,21 @@ async function answerWithProvider(providerId, prompt, body, requestedModel = pro
 function buildProviderPrompt(prompt, body) {
     const lines = [];
 
+    if (body.displayName) {
+        lines.push(`User's preferred name: ${String(body.displayName).trim().slice(0, 120)}`);
+    }
+
+    const styleMap = {
+        concise: "Response style: Concise — respond directly, keep explanations compact, and avoid filler.",
+        explanatory: "Response style: Explanatory — walk through reasoning step-by-step with clear examples and structured sections.",
+        formal: "Response style: Formal — use clear, polished, professional prose suitable for documentation or business communication.",
+        code_first: "Response style: Code-First — lead with clean, runnable code or exact commands and keep commentary brief."
+    };
+    const styleKey = String(body.responseStyle || "default").trim();
+    if (styleMap[styleKey]) {
+        lines.push(`--- STYLE PRESET ---\n${styleMap[styleKey]}`);
+    }
+
     if (body.customInstructions && body.customInstructions.enabled !== false) {
         const about = String(body.customInstructions.about || "").trim();
         const response = String(body.customInstructions.response || "").trim();
@@ -1918,14 +1847,22 @@ function buildProviderPrompt(prompt, body) {
     }
 
     if (body.web) {
-        lines.push("The user enabled web research. If live search context is not provided, say that a search connector is needed before making current claims.");
+        lines.push("The user enabled web research. If live search context is not provided, say clearly when real-time lookup would be needed rather than fabricating live facts.");
     }
 
     if (body.file && body.file.name) {
-        lines.push(`Attached file metadata: ${body.file.name}, ${body.file.size || "unknown size"}, ${body.file.type || "unknown type"}. If file contents are not included, explain that file text extraction must be connected for a true file analysis.`);
+        lines.push(`--- ATTACHED FILE: ${String(body.file.name).slice(0, 180)} (${body.file.size || "unknown size"}, ${body.file.type || "unknown type"}) ---`);
+        if (typeof body.file.content === "string" && body.file.content.trim()) {
+            lines.push(body.file.content.slice(0, 24000));
+            lines.push("--- END ATTACHED FILE ---");
+        } else if (typeof body.file.dataUrl === "string" && body.file.dataUrl.startsWith("data:image/")) {
+            lines.push("An image file has been attached alongside this prompt.");
+        } else {
+            lines.push("Note: Only metadata is available for this binary/unsupported file format.");
+        }
     }
 
-    lines.push("CRITICAL IMAGE GENERATION RULE: If the user asks to generate, create, draw, paint, or show an image, picture, photo, artwork, or illustration (e.g. 'generate an image of a man walking with a lion'), you MUST include a Markdown image link in your output using this exact format: ![Image Description](https://image.pollinations.ai/prompt/URL_ENCODED_ENGLISH_PROMPT?width=1024&height=1024&nologo=true). Do NOT just describe the image in text — ALWAYS include the Markdown image link so the image actually renders in the user's chat window!");
+    lines.push("CRITICAL IMAGE GENERATION RULE: Only when the user explicitly asks to generate, create, draw, paint, or design an image, picture, photo, artwork, or illustration, include a Markdown image link using ![Image Description](https://image.pollinations.ai/prompt/URL_ENCODED_ENGLISH_PROMPT?width=1024&height=1024&nologo=true).");
 
     if (lines.length > 0) {
         lines.push("");
@@ -1935,10 +1872,10 @@ function buildProviderPrompt(prompt, body) {
     return lines.join("\n");
 }
 
-async function callProvider(providerId, prompt, conversationHistory = []) {
+async function callProvider(providerId, prompt, conversationHistory = [], options = {}) {
     const config = providerConfig[providerId];
     if (providerId !== "meta" && providerId !== "ollama" && (!config || !process.env[config.keyEnv]) && process.env.OPENROUTER_API_KEY) {
-        return callOpenRouterFallback(providerId, prompt, conversationHistory);
+        return callOpenRouterFallback(providerId, prompt, conversationHistory, options);
     }
 
     if (providerId === "chatgpt") {
@@ -1947,12 +1884,13 @@ async function callProvider(providerId, prompt, conversationHistory = []) {
             key: process.env.OPENAI_API_KEY,
             model: getProviderModel("chatgpt"),
             prompt,
-            conversationHistory
+            conversationHistory,
+            file: options.file
         });
     }
 
     if (providerId === "claude") {
-        return callAnthropic(prompt, conversationHistory);
+        return callAnthropic(prompt, conversationHistory, options);
     }
 
     if (providerId === "grok") {
@@ -1961,7 +1899,8 @@ async function callProvider(providerId, prompt, conversationHistory = []) {
             key: process.env.XAI_API_KEY,
             model: getProviderModel("grok"),
             prompt,
-            conversationHistory
+            conversationHistory,
+            file: options.file
         });
     }
 
@@ -2015,7 +1954,8 @@ async function callProvider(providerId, prompt, conversationHistory = []) {
             key: process.env.GEMINI_API_KEY,
             model: getProviderModel("gemini"),
             prompt,
-            conversationHistory
+            conversationHistory,
+            file: options.file
         });
     }
 
@@ -2033,7 +1973,7 @@ async function callProvider(providerId, prompt, conversationHistory = []) {
     throw new Error(`Unsupported provider: ${providerId}`);
 }
 
-async function callOpenRouterFallback(providerId, prompt, conversationHistory = []) {
+async function callOpenRouterFallback(providerId, prompt, conversationHistory = [], options = {}) {
     const modelMap = {
         chatgpt: "openai/gpt-4o-mini",
         claude: "anthropic/claude-haiku-4.5",
@@ -2052,6 +1992,7 @@ async function callOpenRouterFallback(providerId, prompt, conversationHistory = 
         model: openRouterModel,
         prompt,
         conversationHistory,
+        file: options.file,
         headers: {
             "HTTP-Referer": process.env.APP_URL || `http://localhost:${port}`,
             "X-Title": "Wondrilla"
@@ -2082,20 +2023,53 @@ async function callOpenAiResponses(prompt) {
     return text;
 }
 
-async function callAnthropic(prompt, conversationHistory = []) {
+async function callAnthropic(prompt, conversationHistory = [], options = {}) {
     const formattedHistory = [];
     if (Array.isArray(conversationHistory)) {
         for (const msg of conversationHistory) {
             if (msg && (msg.role === "user" || msg.role === "assistant") && typeof msg.content === "string") {
-                formattedHistory.push({ role: msg.role, content: msg.content.trim() });
+                const text = msg.content.trim();
+                if (!text) continue;
+                if (formattedHistory.length === 0 && msg.role === "assistant") continue;
+                const prev = formattedHistory[formattedHistory.length - 1];
+                if (prev && prev.role === msg.role) {
+                    prev.content += `\n\n${text}`;
+                } else {
+                    formattedHistory.push({ role: msg.role, content: text });
+                }
             }
         }
     }
 
-    const messages = [
-        ...formattedHistory,
-        { role: "user", content: prompt }
-    ];
+    let userContent = prompt;
+    const dataUrl = options?.file?.dataUrl;
+    if (typeof dataUrl === "string") {
+        const imgMatch = dataUrl.match(/^data:(image\/(?:png|jpeg|gif|webp));base64,([A-Za-z0-9+/=]+)$/);
+        if (imgMatch) {
+            userContent = [
+                {
+                    type: "image",
+                    source: {
+                        type: "base64",
+                        media_type: imgMatch[1],
+                        data: imgMatch[2]
+                    }
+                },
+                { type: "text", text: prompt }
+            ];
+        }
+    }
+
+    const messages = [...formattedHistory];
+    const lastMsg = messages[messages.length - 1];
+    if (lastMsg && lastMsg.role === "user" && typeof userContent === "string") {
+        lastMsg.content += `\n\n${userContent}`;
+    } else if (lastMsg && lastMsg.role === "user" && Array.isArray(userContent)) {
+        userContent.unshift({ type: "text", text: `${lastMsg.content}\n\n` });
+        lastMsg.content = userContent;
+    } else {
+        messages.push({ role: "user", content: userContent });
+    }
 
     const llmTools = getMcpToolsForLlm();
     const anthropicTools = llmTools.map((t) => ({
@@ -2107,7 +2081,8 @@ async function callAnthropic(prompt, conversationHistory = []) {
     for (let turn = 0; turn < 5; turn++) {
         const payload = {
             model: getProviderModel("claude"),
-            max_tokens: 900,
+            max_tokens: 1500,
+            system: "You are Wondrilla, an intelligent, helpful, and accurate AI assistant. Follow the user's style and custom instructions precisely, format code in fenced Markdown blocks with language tags, and never fabricate live facts or tool outputs.",
             messages
         };
 
@@ -2157,20 +2132,29 @@ async function callAnthropic(prompt, conversationHistory = []) {
     throw new Error("Max tool call turns reached.");
 }
 
-async function callOpenAiCompatible({ url, key, model, prompt, conversationHistory = [], headers = {} }) {
+async function callOpenAiCompatible({ url, key, model, prompt, conversationHistory = [], headers = {}, file = null }) {
     const formattedHistory = [];
     if (Array.isArray(conversationHistory)) {
         for (const msg of conversationHistory) {
             if (msg && (msg.role === "user" || msg.role === "assistant") && typeof msg.content === "string") {
-                formattedHistory.push({ role: msg.role, content: msg.content.trim() });
+                const text = msg.content.trim();
+                if (text) formattedHistory.push({ role: msg.role, content: text });
             }
         }
     }
 
+    let userContent = prompt;
+    if (file && typeof file.dataUrl === "string" && /^data:image\/(?:png|jpeg|gif|webp);base64,/.test(file.dataUrl)) {
+        userContent = [
+            { type: "text", text: prompt },
+            { type: "image_url", image_url: { url: file.dataUrl } }
+        ];
+    }
+
     const messages = [
-        { role: "system", content: "You are Wondrilla, a concise and useful AI assistant. Maintain context across user messages and answer follow-up questions directly." },
+        { role: "system", content: "You are Wondrilla, an intelligent and accurate AI assistant. Maintain context across user messages, follow custom instructions and response style preferences, use clean Markdown with fenced code blocks when helpful, and answer follow-up questions directly." },
         ...formattedHistory,
-        { role: "user", content: prompt }
+        { role: "user", content: userContent }
     ];
 
     const llmTools = getMcpToolsForLlm();
@@ -2180,7 +2164,7 @@ async function callOpenAiCompatible({ url, key, model, prompt, conversationHisto
             model,
             messages,
             temperature: 0.7,
-            max_tokens: 900
+            max_tokens: 1500
         };
 
         if (llmTools.length > 0) {
@@ -2329,6 +2313,97 @@ function createSupabaseServerClient() {
             autoRefreshToken: false
         }
     });
+}
+
+async function findUserByEmail(email) {
+    if (!supabase || !email) return null;
+    const normalized = String(email).trim().toLowerCase();
+    if (!normalized) return null;
+    const { data } = await supabase
+        .from("wondrilla_users")
+        .select("*")
+        .eq("email", normalized)
+        .order("created_at", { ascending: true });
+    if (!data || data.length === 0) return null;
+    return data.find((u) => u.plan === "studio" || u.plan === "pro") || data[0];
+}
+
+async function ensureUserRecord(userId, email) {
+    const normalizedEmail = email ? String(email).trim().toLowerCase() : null;
+    if (!supabase) {
+        return {
+            user_id: userId || "guest",
+            email: normalizedEmail,
+            plan: normalizedEmail === "alrckle@gmail.com" ? "studio" : "free",
+            messages_used: 0,
+            custom_instructions_enabled: true,
+            response_style: "default",
+            memories_json: [],
+            memory_enabled: true,
+            preferred_model: "auto"
+        };
+    }
+
+    let user = null;
+    if (normalizedEmail) {
+        user = await findUserByEmail(normalizedEmail);
+    }
+    if (!user && userId) {
+        const { data: byId } = await supabase
+            .from("wondrilla_users")
+            .select("*")
+            .eq("user_id", userId)
+            .order("created_at", { ascending: true });
+        if (byId && byId.length > 0) user = byId[0];
+    }
+
+    if (!user) {
+        const effectiveId = userId || crypto.randomUUID();
+        const defaultPlan = normalizedEmail === "alrckle@gmail.com" ? "studio" : "free";
+        const { data: created, error } = await supabase
+            .from("wondrilla_users")
+            .insert([{
+                user_id: effectiveId,
+                email: normalizedEmail,
+                plan: defaultPlan,
+                messages_used: 0,
+                custom_instructions_enabled: true,
+                response_style: "default",
+                memories_json: [],
+                memory_enabled: true,
+                preferred_model: "auto"
+            }])
+            .select()
+            .single();
+
+        if (error) {
+            if (normalizedEmail) {
+                const retry = await findUserByEmail(normalizedEmail);
+                if (retry) return retry;
+            }
+            if (userId) {
+                const { data: retryById } = await supabase
+                    .from("wondrilla_users")
+                    .select("*")
+                    .eq("user_id", userId)
+                    .maybeSingle();
+                if (retryById) return retryById;
+            }
+            throw error;
+        }
+        user = created;
+        if (normalizedEmail) {
+            sendWelcomeEmail(normalizedEmail).catch(console.error);
+        }
+    } else if (normalizedEmail && !user.email) {
+        await supabase
+            .from("wondrilla_users")
+            .update({ email: normalizedEmail, updated_at: new Date().toISOString() })
+            .eq("user_id", user.user_id);
+        user.email = normalizedEmail;
+    }
+
+    return user;
 }
 
 function publicSupabaseStatus() {
@@ -2603,7 +2678,7 @@ function sendJson(response, statusCode, payload) {
 function corsHeaders() {
     return {
         "Access-Control-Allow-Origin": "*",
-        "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
+        "Access-Control-Allow-Methods": "GET,POST,DELETE,OPTIONS",
         "Access-Control-Allow-Headers": "Content-Type"
     };
 }
@@ -2638,12 +2713,41 @@ function readJsonBody(request) {
 }
 
 async function serveStatic(pathname, response, headOnly) {
-    const safePath = pathname === "/" ? "/index.html" : decodeURIComponent(pathname);
-    const resolvedPath = path.resolve(rootDir, `.${safePath}`);
+    let decodedPath;
+    try {
+        decodedPath = pathname === "/" ? "/index.html" : decodeURIComponent(pathname);
+    } catch {
+        response.writeHead(400);
+        response.end("Bad Request");
+        return;
+    }
+
+    const normalizedPosix = path.posix.normalize(decodedPath.replace(/\\/g, "/"));
+    const segments = normalizedPosix.split("/").filter(Boolean);
+    const hasHiddenSegment = segments.some((seg, idx) => seg.startsWith(".") && !(idx === 0 && seg === ".well-known"));
+    const blockedTopLevelFiles = new Set([
+        "server.mjs",
+        "package.json",
+        "package-lock.json",
+        "mcp_config.json",
+        "mcp-image-server.js",
+        "check-db.mjs",
+        "run-sql.mjs",
+        "verify_test.mjs",
+        "create-razorpay-plans.mjs",
+        "create-yearly-razorpay-plans.mjs"
+    ]);
+    const isBlockedFile =
+        hasHiddenSegment ||
+        (segments.length === 1 && blockedTopLevelFiles.has(segments[0].toLowerCase())) ||
+        normalizedPosix.toLowerCase().endsWith(".mjs") ||
+        normalizedPosix.toLowerCase().endsWith(".env");
+
+    const resolvedPath = path.resolve(rootDir, `.${decodedPath}`);
     const insideRoot = resolvedPath === rootDir || resolvedPath.startsWith(`${rootDir}${path.sep}`);
 
-    if (!insideRoot) {
-        response.writeHead(403);
+    if (!insideRoot || isBlockedFile) {
+        response.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
         response.end("Forbidden");
         return;
     }
@@ -3064,7 +3168,7 @@ async function executeMcpToolCall(fullName, argsString) {
 }
 
 async function initMcpServers() {
-    const localPath = path.join(process.cwd(), "mcp_config.json");
+    const localPath = path.join(rootDir, "mcp_config.json");
     let configData = null;
 
     if (existsSync(localPath)) {

@@ -1,5 +1,3 @@
-import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
-
 (function () {
     "use strict";
 
@@ -35,31 +33,46 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
         gemini: "Focus on synthesis: collect all inputs, outline the connections and patterns between them, and frame a solution that builds on those shared strengths. I can guide you through analyzing these relationships step-by-step."
     };
 
+    const STYLE_LABELS = {
+        default: "Balanced",
+        concise: "Concise",
+        explanatory: "Explanatory",
+        formal: "Formal",
+        code_first: "Code-First"
+    };
+
     const state = {
         userId: null,
-        selectedModel: "auto",
+        selectedModel: localStorage.getItem("wondrilla_preferred_model") || "auto",
         compare: false,
         web: false,
-        used: Number.parseInt(localStorage.getItem("wondrilla_used") || "7", 10),
+        used: Number.parseInt(localStorage.getItem("wondrilla_used") || "0", 10) || 0,
         plan: localStorage.getItem("wondrilla_plan") || "free",
         billing: "monthly",
         attachedFile: null,
         gatewayOnline: false,
         providerStatus: new Map(),
         history: [],
+        historyFilter: "",
         currentConversationId: null,
         compareModels: ["claude", "chatgpt", "deepseek"],
+        responseStyle: localStorage.getItem("wondrilla_response_style") || "default",
+        displayName: localStorage.getItem("wondrilla_custom_display_name") || "",
         customInstructions: {
-            about: "",
-            response: "",
-            enabled: true
+            about: localStorage.getItem("wondrilla_ci_about") || "",
+            response: localStorage.getItem("wondrilla_ci_response") || "",
+            enabled: localStorage.getItem("wondrilla_ci_enabled") !== "false"
         },
-        memories: JSON.parse(localStorage.getItem("wondrilla_memories") || JSON.stringify([
-            "Prefers clean code in TypeScript & modern ES Modules",
-            "Speaks English & Hindi",
-            "Building full-stack app on Wondrilla"
-        ])),
-        memoryEnabled: localStorage.getItem("wondrilla_memory_enabled") !== "false"
+        memories: (() => {
+            try {
+                const parsed = JSON.parse(localStorage.getItem("wondrilla_memories") || "[]");
+                return Array.isArray(parsed) ? parsed : [];
+            } catch {
+                return [];
+            }
+        })(),
+        memoryEnabled: localStorage.getItem("wondrilla_memory_enabled") !== "false",
+        activeAbortController: null
     };
 
     let supabaseClient = null;
@@ -168,9 +181,21 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
         clearChatsBtn: document.getElementById("clear-chats-btn"),
         deleteAccountBtn: document.getElementById("delete-account-btn"),
         personalizationForm: document.getElementById("personalization-form"),
+        personalizationDisplayName: document.getElementById("personalization-display-name"),
+        personalizationStylePicker: document.getElementById("personalization-style-picker"),
         personalizationAbout: document.getElementById("personalization-about"),
         personalizationResponse: document.getElementById("personalization-response"),
         personalizationEnabled: document.getElementById("personalization-enabled"),
+        composerStylePill: document.getElementById("composer-style-pill"),
+        composerStyleLabel: document.getElementById("composer-style-label"),
+        stopBtn: document.getElementById("stop-btn"),
+        toggleHistorySearchBtn: document.getElementById("toggle-history-search-btn"),
+        historySearchWrap: document.getElementById("history-search-wrap"),
+        historySearchInput: document.getElementById("history-search-input"),
+        historySearchClearBtn: document.getElementById("history-search-clear-btn"),
+        libraryGrid: document.getElementById("library-grid"),
+        toolTesterModal: document.getElementById("tool-tester-modal"),
+        customConnectorModal: document.getElementById("custom-connector-modal"),
         tabServersBtn: document.getElementById("tab-servers-btn"),
         tabAddBtn: document.getElementById("tab-add-btn"),
         tabTesterBtn: document.getElementById("tab-tester-btn"),
@@ -306,16 +331,6 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
         document.querySelectorAll("[data-model]").forEach((button) => {
             button.addEventListener("click", () => selectModel(button.dataset.model));
         });
-    }
-
-    function renderHistory() {
-        const historyBlock = document.querySelector(".history-block");
-        if (historyBlock) {
-            historyBlock.classList.toggle("hidden", state.history.length === 0);
-        }
-        elements.historyList.innerHTML = state.history.map((item, index) => `
-            <button class="history-item ${index === 0 ? "active" : ""}" type="button">${escapeHtml(item)}</button>
-        `).join("");
     }
 
     function selectModel(id) {
@@ -514,7 +529,7 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
             }
         }
 
-        const activeUser = loggedInUser || { email: localStorage.getItem("wondrilla_email") || "alrckle@gmail.com" };
+        const activeUser = loggedInUser || (localStorage.getItem("wondrilla_email") ? { email: localStorage.getItem("wondrilla_email") } : null);
         const displayName = getUserName(activeUser);
         const initials = getUserInitials(activeUser);
         const sidebarAvatar = document.getElementById("sidebar-avatar");
@@ -524,7 +539,11 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
         const mobileHeroName = document.getElementById("mobile-hero-name");
         if (mobileHeroName) mobileHeroName.textContent = displayName;
         const mobileHeroBadge = document.getElementById("mobile-hero-badge");
-        if (mobileHeroBadge) mobileHeroBadge.textContent = state.plan === "free" ? "Free Member" : `${planCapitalized} Member`;
+        if (mobileHeroBadge) mobileHeroBadge.textContent = state.plan === "free" ? "Free Plan" : `${planCapitalized} Member`;
+        const workspacePersonalDesc = document.getElementById("workspace-personal-desc");
+        if (workspacePersonalDesc) {
+            workspacePersonalDesc.textContent = `Default workspace for ${displayName} • ${planCapitalized} Tier • Single User`;
+        }
         updatePricingModalUI();
     }
 
@@ -571,6 +590,7 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 
     function openModal(modal) {
         closeModals();
+        toggleSidebar(false);
         elements.scrim.classList.remove("hidden");
         modal.classList.remove("hidden");
         document.body.style.overflow = "hidden";
@@ -592,6 +612,8 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
         if (elements.profileModal) elements.profileModal.classList.add("hidden");
         if (elements.resetModal) elements.resetModal.classList.add("hidden");
         if (elements.mcpConnectModal) elements.mcpConnectModal.classList.add("hidden");
+        if (elements.toolTesterModal) elements.toolTesterModal.classList.add("hidden");
+        if (elements.customConnectorModal) elements.customConnectorModal.classList.add("hidden");
         if (elements.reportModal) elements.reportModal.classList.add("hidden");
         document.body.style.overflow = "";
     }
@@ -616,6 +638,7 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
             elements.chatView.classList.add("hidden");
             elements.libraryView.classList.remove("hidden");
             if (elements.marketingView) elements.marketingView.classList.add("hidden");
+            renderLibrary();
         } else if (view === "marketing") {
             elements.chatView.classList.add("hidden");
             elements.libraryView.classList.add("hidden");
@@ -679,23 +702,63 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
         }
     }
 
+    async function deleteConversation(convId) {
+        if (!convId) return;
+        let historyIndex = loadHistoryIndex().filter((h) => h.id !== convId);
+        try {
+            localStorage.setItem("wondrilla_history_index", JSON.stringify(historyIndex));
+            state.history = historyIndex.map((h) => h.title);
+            localStorage.setItem("wondrilla_history", JSON.stringify(state.history));
+            localStorage.removeItem("wondrilla_conv_" + convId);
+            if (localStorage.getItem("wondrilla_active_conv_id") === convId) {
+                localStorage.removeItem("wondrilla_active_conv_id");
+            }
+        } catch (e) {}
+
+        if (state.currentConversationId === convId) {
+            state.currentConversationId = null;
+            if (elements.messages) elements.messages.innerHTML = "";
+            if (elements.welcomeState) elements.welcomeState.classList.remove("hidden");
+            document.documentElement.classList.remove("has-active-chat");
+            localStorage.removeItem("wondrilla_messages");
+        }
+
+        renderHistory();
+
+        if (state.userId || (loggedInUser && loggedInUser.email)) {
+            fetchJson("/api/conversations", {
+                method: "DELETE",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    userId: state.userId,
+                    email: loggedInUser ? loggedInUser.email : null,
+                    conversationId: convId
+                })
+            }).catch(() => {});
+        }
+        showToast("Conversation deleted");
+    }
+
     function renderHistory() {
         if (!elements.historyList) return;
         elements.historyList.innerHTML = "";
 
-        if (!isUserLoggedIn()) {
-            elements.historyList.innerHTML = `<div style="padding: 12px 10px; font-size: 13px; color: var(--muted); opacity: 0.7; text-align: left;">No recent conversations</div>`;
-            return;
-        }
-        
         const historyIndex = loadHistoryIndex();
-        
-        if (!historyIndex || historyIndex.length === 0) {
-            elements.historyList.innerHTML = `<div style="padding: 12px 10px; font-size: 13px; color: var(--muted); opacity: 0.7; text-align: left;">No recent conversations</div>`;
+        const filterQuery = (state.historyFilter || "").trim().toLowerCase();
+        const visibleItems = filterQuery
+            ? historyIndex.filter((item) => (item.title || "").toLowerCase().includes(filterQuery))
+            : historyIndex;
+
+        if (!visibleItems || visibleItems.length === 0) {
+            const emptyLabel = filterQuery ? "No matching conversations" : "No recent conversations";
+            elements.historyList.innerHTML = `<div style="padding: 12px 10px; font-size: 13px; color: var(--muted); opacity: 0.7; text-align: left;">${emptyLabel}</div>`;
             return;
         }
 
-        historyIndex.forEach((item) => {
+        visibleItems.forEach((item) => {
+            const rowWrap = document.createElement("div");
+            rowWrap.className = "history-item-wrap";
+
             const btn = document.createElement("button");
             btn.className = "history-item";
             if (state.currentConversationId === item.id) {
@@ -713,7 +776,21 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
                 showToast(`Loaded: ${item.title}`);
                 renderHistory();
             });
-            elements.historyList.appendChild(btn);
+
+            const delBtn = document.createElement("button");
+            delBtn.type = "button";
+            delBtn.className = "history-delete-btn";
+            delBtn.setAttribute("aria-label", `Delete conversation ${item.title}`);
+            delBtn.setAttribute("title", "Delete conversation");
+            delBtn.innerHTML = `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>`;
+            delBtn.addEventListener("click", (e) => {
+                e.stopPropagation();
+                deleteConversation(item.id);
+            });
+
+            rowWrap.appendChild(btn);
+            rowWrap.appendChild(delBtn);
+            elements.historyList.appendChild(rowWrap);
         });
     }
 
@@ -852,45 +929,155 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
             .replaceAll("'", "&#039;");
     }
 
+    function sanitizeSafeUrl(rawUrl) {
+        const clean = String(rawUrl || "").replaceAll("&amp;", "&").trim();
+        if (/^(https?:\/\/|data:image\/)/i.test(clean)) {
+            return clean.replaceAll('"', "&quot;");
+        }
+        return "#";
+    }
+
     function formatText(value) {
         if (!value) return "";
+        const placeholders = [];
+        const hold = (html) => {
+            const token = `\u0000WDL${placeholders.length}\u0000`;
+            placeholders.push(html);
+            return token;
+        };
+
         let text = escapeHtml(value);
 
-        // Code blocks: ```lang ... ```
-        text = text.replace(/```([\s\S]*?)```/g, '<pre class="md-code-block"><code>$1</code></pre>');
-
-        // Inline code: `code`
-        text = text.replace(/`([^`]+)`/g, '<code class="md-inline-code">$1</code>');
-
-        // Headings: ### Header, ## Header, # Header
-        text = text.replace(/^###\s+(.*$)/gim, '<h4 style="margin: 12px 0 6px; font-size: 15px; font-weight: 700; color: var(--ink);">$1</h4>');
-        text = text.replace(/^##\s+(.*$)/gim, '<h3 style="margin: 14px 0 6px; font-size: 17px; font-weight: 700; color: var(--ink);">$1</h3>');
-        text = text.replace(/^#\s+(.*$)/gim, '<h2 style="margin: 16px 0 8px; font-size: 19px; font-weight: 800; color: var(--ink);">$1</h2>');
-
-        // Markdown images: ![alt](url)
-        text = text.replace(/!\[(.*?)\]\((.*?)\)/g, (match, alt, url) => {
-            const cleanUrl = url.replaceAll("&amp;", "&");
-            return `<img src="${cleanUrl}" alt="${alt}" loading="lazy" style="max-width: 100%; max-height: 512px; border-radius: 12px; margin-top: 10px; border: 1px solid var(--line-soft); display: block; box-shadow: 0 4px 20px rgba(0,0,0,0.3);">`;
-        });
-        
-        // Markdown links: [text](url)
-        text = text.replace(/\[(.*?)\]\((.*?)\)/g, (match, linkText, url) => {
-            const cleanUrl = url.replaceAll("&amp;", "&");
-            return `<a href="${cleanUrl}" target="_blank" style="color: var(--acid); text-decoration: underline;">${linkText}</a>`;
+        // 1. Protect fenced code blocks ```lang\n...\n``` with Claude-style header & copy button
+        text = text.replace(/```([a-zA-Z0-9_+-]*)[ \t]*\r?\n?([\s\S]*?)```/g, (_, lang, codeBody) => {
+            const cleanLang = (lang || "code").trim();
+            const cleanCode = codeBody.replace(/\r?\n$/, "");
+            return hold(
+                `<div class="code-block-wrap">` +
+                `<div class="code-block-header"><span>${escapeHtml(cleanLang)}</span>` +
+                `<button type="button" class="copy-code-btn" aria-label="Copy code snippet">Copy code</button></div>` +
+                `<pre class="md-code-block"><code>${cleanCode}</code></pre>` +
+                `</div>`
+            );
         });
 
-        // Bold: **text** or __text__
-        text = text.replace(/\*\*((?:[^*]|\*[^*])*?)\*\*/g, "<strong>$1</strong>");
-        text = text.replace(/__((?:[^_]|_[^_])*?)__/g, "<strong>$1</strong>");
+        // 2. Protect inline code `code`
+        text = text.replace(/`([^`\n]+)`/g, (_, code) => hold(`<code class="md-inline-code">${code}</code>`));
 
-        // Italics: *text* or _text_
-        text = text.replace(/\*([^*]+)\*/g, "<em>$1</em>");
-        text = text.replace(/_([^_]+)_/g, "<em>$1</em>");
+        // 3. Protect Markdown images ![alt](url) before italic/underscore passes
+        text = text.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_, alt, url) => {
+            const safeUrl = sanitizeSafeUrl(url);
+            return hold(`<img src="${safeUrl}" alt="${alt}" loading="lazy" style="max-width: 100%; max-height: 512px; border-radius: 12px; margin: 10px 0; border: 1px solid var(--line-soft); display: block; box-shadow: 0 4px 20px rgba(0,0,0,0.28);">`);
+        });
 
-        // Strip remaining raw asterisks so raw ** formatting never shows in UI
-        text = text.replace(/\*\*/g, "");
+        // 4. Protect Markdown links [label](url) before italic/underscore passes
+        text = text.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, linkText, url) => {
+            const safeUrl = sanitizeSafeUrl(url);
+            return hold(`<a href="${safeUrl}" target="_blank" rel="noopener noreferrer">${linkText}</a>`);
+        });
 
-        return text.replace(/\n/g, "<br>");
+        // 5. Block-level formatting (headings, blockquotes, lists, hr) line by line
+        const rawLines = text.split(/\r?\n/);
+        const out = [];
+        let listType = null;
+
+        const closeList = () => {
+            if (listType) {
+                out.push(`</${listType}>`);
+                listType = null;
+            }
+        };
+
+        const applyInline = (segment) => {
+            return segment
+                .replace(/\*\*((?:[^*]|\*(?!\*))+?)\*\*/g, "<strong>$1</strong>")
+                .replace(/__((?:[^_]|_(?!_))+?)__/g, "<strong>$1</strong>")
+                .replace(/(^|[^\w*])\*([^*\n]+?)\*(?=[^\w*]|$)/g, "$1<em>$2</em>")
+                .replace(/(^|[^\w])_([^_\n]+?)_(?=[^\w]|$)/g, "$1<em>$2</em>");
+        };
+
+        for (let i = 0; i < rawLines.length; i++) {
+            const line = rawLines[i];
+            const trimmed = line.trim();
+
+            if (!trimmed) {
+                closeList();
+                continue;
+            }
+
+            if (/^\u0000WDL\d+\u0000$/.test(trimmed)) {
+                closeList();
+                out.push(trimmed);
+                continue;
+            }
+
+            const headingMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
+            if (headingMatch) {
+                closeList();
+                const level = Math.min(4, headingMatch[1].length);
+                out.push(`<h${level}>${applyInline(headingMatch[2])}</h${level}>`);
+                continue;
+            }
+
+            if (/^(?:-{3,}|\*{3,})$/.test(trimmed)) {
+                closeList();
+                out.push("<hr>");
+                continue;
+            }
+
+            const quoteMatch = line.match(/^\s*&gt;\s?(.*)$/);
+            if (quoteMatch) {
+                closeList();
+                out.push(`<blockquote>${applyInline(quoteMatch[1])}</blockquote>`);
+                continue;
+            }
+
+            const ulMatch = line.match(/^\s*[-*•]\s+(.+)$/);
+            if (ulMatch) {
+                if (listType !== "ul") {
+                    closeList();
+                    listType = "ul";
+                    out.push("<ul>");
+                }
+                out.push(`<li>${applyInline(ulMatch[1])}</li>`);
+                continue;
+            }
+
+            const olMatch = line.match(/^\s*\d+\.\s+(.+)$/);
+            if (olMatch) {
+                if (listType !== "ol") {
+                    closeList();
+                    listType = "ol";
+                    out.push("<ol>");
+                }
+                out.push(`<li>${applyInline(olMatch[1])}</li>`);
+                continue;
+            }
+
+            // Markdown table detection
+            if (trimmed.includes("|") && i + 1 < rawLines.length && /^\s*\|?[:\-|\s]+\|?\s*$/.test(rawLines[i + 1])) {
+                closeList();
+                const parseCells = (row) => row.replace(/^\||\|$/g, "").split("|").map((c) => applyInline(c.trim()));
+                const headers = parseCells(trimmed);
+                i++; // skip divider
+                const rows = [];
+                while (i + 1 < rawLines.length && rawLines[i + 1].trim().includes("|")) {
+                    rows.push(parseCells(rawLines[++i].trim()));
+                }
+                const thead = `<thead><tr>${headers.map((h) => `<th>${h}</th>`).join("")}</tr></thead>`;
+                const tbody = `<tbody>${rows.map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join("")}</tr>`).join("")}</tbody>`;
+                out.push(`<table class="md-table">${thead}${tbody}</table>`);
+                continue;
+            }
+
+            closeList();
+            out.push(`<p>${applyInline(trimmed)}</p>`);
+        }
+        closeList();
+
+        let rendered = out.join("");
+        rendered = rendered.replace(/\u0000WDL(\d+)\u0000/g, (_, idx) => placeholders[Number(idx)] || "");
+        return rendered;
     }
 
     function addUserMessage(text, file) {
@@ -971,6 +1158,14 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
                 <button type="button" class="msg-action-btn copy-content-btn" aria-label="Copy AI response">
                     <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
                     <span>Copy</span>
+                </button>
+                <button type="button" class="msg-action-btn regenerate-content-btn" aria-label="Regenerate response">
+                    <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+                    <span>Retry</span>
+                </button>
+                <button type="button" class="msg-action-btn save-library-btn" aria-label="Save response to Library">
+                    <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m19 21-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>
+                    <span>Save</span>
                 </button>
                 <button type="button" class="msg-action-btn report-content-btn" aria-label="Report offensive AI content">
                     <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"/><line x1="4" y1="22" x2="4" y2="15"/></svg>
@@ -1105,6 +1300,11 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
             return;
         }
 
+        if (state.activeAbortController) {
+            try { state.activeAbortController.abort(); } catch (e) {}
+        }
+        state.activeAbortController = new AbortController();
+
         const conversationHistory = getActiveConversationHistory(10);
         const attachedFile = state.attachedFile;
         resetAttachedFile();
@@ -1116,11 +1316,13 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
         elements.promptInput.value = "";
         autoResize();
         elements.sendBtn.disabled = true;
+        if (elements.stopBtn) elements.stopBtn.classList.remove("hidden");
 
-
-        state.used += state.compare ? 3 : 1;
+        state.used += state.compare ? (state.compareModels.length || 3) : 1;
         updateUsage();
         scrollToBottom();
+
+        const activeDisplayName = getUserName(loggedInUser);
 
         if (state.compare) {
             const typing = addTypingMessage(models[0]);
@@ -1130,16 +1332,18 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
                     userId: state.userId,
                     email: loggedInUser && loggedInUser.email ? loggedInUser.email : null,
                     conversationId: state.currentConversationId,
-                    conversationTitle: cleanText.slice(0, 40),
+                    conversationTitle: cleanText.slice(0, 50),
                     modelId: state.selectedModel,
                     prompt: cleanText,
                     compare: true,
                     compareModels: state.compareModels,
                     web: state.web,
+                    responseStyle: state.responseStyle,
+                    displayName: activeDisplayName !== "Guest User" ? activeDisplayName : "",
                     file: publicFilePayload(attachedFile),
                     customInstructions: state.customInstructions,
                     conversationHistory
-                });
+                }, state.activeAbortController.signal);
                 typing.remove();
                 addCompareAnswers(response.answers, attachedFile);
                 if (response.used !== undefined) {
@@ -1148,9 +1352,15 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
                 }
             } catch (error) {
                 typing.remove();
-                addCompareAnswers(localCompareAnswers(error), attachedFile);
+                if (error.name === "AbortError") {
+                    addAssistantMessage(models[0], "*(Generation stopped by user)*", addTypingMessage(models[0]), { mode: "live", modelId: state.selectedModel });
+                } else {
+                    addCompareAnswers(localCompareAnswers(error), attachedFile);
+                }
             } finally {
+                state.activeAbortController = null;
                 elements.sendBtn.disabled = false;
+                if (elements.stopBtn) elements.stopBtn.classList.add("hidden");
                 scrollToBottom();
                 saveCurrentConversation();
             }
@@ -1166,15 +1376,17 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
                 userId: state.userId,
                 email: loggedInUser && loggedInUser.email ? loggedInUser.email : null,
                 conversationId: state.currentConversationId,
-                conversationTitle: cleanText.slice(0, 40),
+                conversationTitle: cleanText.slice(0, 50),
                 modelId: state.selectedModel,
                 prompt: cleanText,
                 compare: false,
                 web: state.web,
+                responseStyle: state.responseStyle,
+                displayName: activeDisplayName !== "Guest User" ? activeDisplayName : "",
                 file: publicFilePayload(attachedFile),
                 customInstructions: state.customInstructions,
                 conversationHistory
-            });
+            }, state.activeAbortController.signal);
             const responseModel = modelById(response.modelId || state.selectedModel);
             addAssistantMessage(responseModel, response.text, typing, response);
             if (response.used !== undefined) {
@@ -1182,22 +1394,29 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
                 updateUsage();
             }
         } catch (error) {
-            const fallback = localSingleAnswer(state.selectedModel, attachedFile, error);
-            addAssistantMessage(modelById(state.selectedModel), fallback.text, typing, fallback);
+            if (error.name === "AbortError") {
+                addAssistantMessage(modelById(state.selectedModel), "*(Generation stopped by user)*", typing, { mode: "live", modelId: state.selectedModel });
+            } else {
+                const fallback = localSingleAnswer(state.selectedModel, attachedFile, error);
+                addAssistantMessage(modelById(state.selectedModel), fallback.text, typing, fallback);
+            }
         } finally {
+            state.activeAbortController = null;
             elements.sendBtn.disabled = false;
+            if (elements.stopBtn) elements.stopBtn.classList.add("hidden");
             scrollToBottom();
             saveCurrentConversation();
         }
     }
-    async function gatewayChat(payload) {
+    async function gatewayChat(payload, signal) {
         if (!payload.memories && state.memoryEnabled && Array.isArray(state.memories) && state.memories.length > 0) {
             payload.memories = state.memories;
         }
         const response = await fetch("/api/chat", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(payload)
+            body: JSON.stringify(payload),
+            signal
         });
         const data = await response.json().catch(() => ({}));
 
@@ -1208,11 +1427,15 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
         return data;
     }
 
-    async function fetchJson(url) {
+    async function fetchJson(url, options = {}) {
         const separator = url.includes("?") ? "&" : "?";
         const nocacheUrl = `${url}${separator}_t=${Date.now()}`;
         const response = await fetch(nocacheUrl, {
-            headers: { Accept: "application/json" },
+            ...options,
+            headers: {
+                Accept: "application/json",
+                ...(options.headers || {})
+            },
             cache: "no-store"
         });
 
@@ -1266,11 +1489,18 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
     function publicFilePayload(file) {
         if (!file) return null;
 
-        return {
+        const payload = {
             name: file.name,
             size: file.size,
             type: file.type
         };
+        if (typeof file.content === "string" && file.content.trim()) {
+            payload.content = file.content.slice(0, 24000);
+        }
+        if (typeof file.dataUrl === "string" && file.dataUrl.startsWith("data:image/") && file.dataUrl.length <= 1400000) {
+            payload.dataUrl = file.dataUrl;
+        }
+        return payload;
     }
 
     function resetAttachedFile() {
@@ -1354,13 +1584,60 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
         const libraryBackBtn = document.getElementById("library-back-btn");
         if (libraryBackBtn) libraryBackBtn.addEventListener("click", () => setView("chat"));
         const brandLink = document.querySelector(".brand");
-        if (brandLink) brandLink.addEventListener("click", (e) => { e.preventDefault(); setView("chat"); });
-
-        const brandLogo = document.querySelector(".brand");
-        if (brandLogo) {
-            brandLogo.addEventListener("click", (e) => {
+        if (brandLink) {
+            brandLink.addEventListener("click", (e) => {
                 e.preventDefault();
                 resetConversation();
+            });
+        }
+
+        if (elements.toggleHistorySearchBtn && elements.historySearchWrap && elements.historySearchInput) {
+            elements.toggleHistorySearchBtn.addEventListener("click", () => {
+                const isHidden = elements.historySearchWrap.classList.toggle("hidden");
+                if (!isHidden) {
+                    setTimeout(() => elements.historySearchInput.focus(), 40);
+                } else {
+                    state.historyFilter = "";
+                    elements.historySearchInput.value = "";
+                    if (elements.historySearchClearBtn) elements.historySearchClearBtn.classList.add("hidden");
+                    renderHistory();
+                }
+            });
+
+            elements.historySearchInput.addEventListener("input", () => {
+                state.historyFilter = elements.historySearchInput.value || "";
+                if (elements.historySearchClearBtn) {
+                    elements.historySearchClearBtn.classList.toggle("hidden", !state.historyFilter);
+                }
+                renderHistory();
+            });
+
+            if (elements.historySearchClearBtn) {
+                elements.historySearchClearBtn.addEventListener("click", () => {
+                    state.historyFilter = "";
+                    elements.historySearchInput.value = "";
+                    elements.historySearchClearBtn.classList.add("hidden");
+                    renderHistory();
+                    elements.historySearchInput.focus();
+                });
+            }
+        }
+
+        if (elements.stopBtn) {
+            elements.stopBtn.addEventListener("click", () => {
+                if (state.activeAbortController) {
+                    state.activeAbortController.abort();
+                    showToast("Stopping generation...");
+                }
+            });
+        }
+
+        if (elements.composerStylePill) {
+            elements.composerStylePill.addEventListener("click", () => {
+                const keys = Object.keys(STYLE_LABELS);
+                const next = keys[(keys.indexOf(state.responseStyle) + 1) % keys.length];
+                setResponseStyle(next, true);
+                showToast(`Style: ${STYLE_LABELS[next]}`);
             });
         }
 
@@ -1404,11 +1681,6 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
         });
 
         elements.attachBtn.addEventListener("click", () => {
-            if (state.plan === "free") {
-                showToast("File uploads require a Pro or Studio subscription");
-                openModal(elements.pricingModal);
-                return;
-            }
             elements.fileInput.click();
         });
 
@@ -1416,18 +1688,21 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
             const file = event.target.files[0];
             if (!file) return;
 
-            const reader = new FileReader();
-            reader.onload = (readerEvent) => {
-                state.attachedFile = {
-                    name: file.name,
-                    size: formatSize(file.size),
-                    type: file.type,
-                    dataUrl: readerEvent.target.result
-                };
+            if (file.size > 4 * 1024 * 1024) {
+                showToast("File is larger than 4 MB. Please pick a smaller file.");
+                elements.fileInput.value = "";
+                return;
+            }
 
-                const isImage = file.type.startsWith("image/");
+            const isImage = file.type.startsWith("image/");
+            const isTextLike = !isImage && (
+                file.type.startsWith("text/") ||
+                /\.(txt|md|markdown|json|csv|tsv|js|mjs|cjs|ts|tsx|jsx|py|html|css|xml|yaml|yml|sql|sh|env|log|java|c|cpp|go|rs)$/i.test(file.name)
+            );
+
+            const finalizePreview = (fileRecord) => {
+                state.attachedFile = fileRecord;
                 const icon = isImage ? "Image" : "File";
-
                 elements.filePreviewContainer.innerHTML = `
                     <div class="file-preview-token">
                         <span class="file-preview-icon">${icon}</span>
@@ -1439,14 +1714,60 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
                     </div>
                 `;
                 elements.filePreviewContainer.classList.remove("hidden");
-
                 document.getElementById("file-preview-remove-btn").addEventListener("click", resetAttachedFile);
             };
-            reader.readAsDataURL(file);
+
+            const dataReader = new FileReader();
+            dataReader.onload = (readerEvent) => {
+                const record = {
+                    name: file.name,
+                    size: formatSize(file.size),
+                    type: file.type || (isTextLike ? "text/plain" : "application/octet-stream"),
+                    dataUrl: readerEvent.target.result,
+                    content: ""
+                };
+                if (isTextLike) {
+                    const textReader = new FileReader();
+                    textReader.onload = (txtEvent) => {
+                        record.content = String(txtEvent.target.result || "").slice(0, 120000);
+                        finalizePreview(record);
+                    };
+                    textReader.readAsText(file);
+                } else {
+                    finalizePreview(record);
+                }
+            };
+            dataReader.readAsDataURL(file);
         });
 
-        document.getElementById("share-btn").addEventListener("click", () => {
-            showToast("Private share links need authentication in production");
+        document.getElementById("share-btn").addEventListener("click", async () => {
+            const msgs = Array.from(elements.messages?.querySelectorAll(".message") || []);
+            if (msgs.length === 0) {
+                showToast("Start a conversation first before sharing");
+                return;
+            }
+            const lines = ["# Wondrilla Conversation\n"];
+            msgs.forEach((node) => {
+                const isUser = node.classList.contains("user");
+                const clone = node.cloneNode(true);
+                clone.querySelectorAll(".message-meta, .message-actions, .copy-code-btn").forEach((el) => el.remove());
+                const text = (clone.textContent || "").trim();
+                if (text) {
+                    lines.push(`${isUser ? "**You**" : "**Wondrilla**"}:\n${text}\n`);
+                }
+            });
+            const transcript = lines.join("\n---\n");
+            if (navigator.share) {
+                try {
+                    await navigator.share({ title: "Wondrilla Conversation", text: transcript.slice(0, 6000) });
+                    return;
+                } catch (e) {}
+            }
+            if (navigator.clipboard) {
+                navigator.clipboard.writeText(transcript).then(() => {
+                    showToast("Conversation transcript copied to clipboard");
+                }).catch(() => showToast("Could not copy conversation"));
+            }
         });
 
         document.querySelectorAll("[data-billing]").forEach((button) => {
@@ -1833,11 +2154,8 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 
         if (elements.profileRow) {
             elements.profileRow.addEventListener("click", () => {
-                if (loggedInUser) {
-                    openProfileModal();
-                } else {
-                    openModal(elements.authModal);
-                }
+                toggleSidebar(false);
+                openProfileModal();
             });
         }
 
@@ -1988,16 +2306,19 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
         if (nameEditCancelBtn) nameEditCancelBtn.addEventListener("click", closeNameEditModal);
 
         if (nameEditSaveBtn && nameEditInput) {
-            nameEditSaveBtn.addEventListener("click", () => {
+            nameEditSaveBtn.addEventListener("click", async () => {
                 const val = nameEditInput.value.trim();
                 if (!val) {
                     showToast("Please enter a valid name");
                     return;
                 }
+                state.displayName = val;
                 localStorage.setItem("wondrilla_custom_display_name", val);
+                if (elements.personalizationDisplayName) elements.personalizationDisplayName.value = val;
                 closeNameEditModal();
-                openProfileModal();
+                updateProfileUI();
                 updatePlanUI();
+                syncPersonalizationToServer({ displayName: val });
                 showToast("Display name updated!");
             });
         }
@@ -2014,6 +2335,7 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
                 localStorage.setItem("wondrilla_memories", JSON.stringify(state.memories));
                 addMemoryInput.value = "";
                 renderMemories();
+                syncPersonalizationToServer({ memories: state.memories });
                 showToast("New memory remembered!");
             });
         }
@@ -2025,6 +2347,7 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
                     state.memories = [];
                     localStorage.setItem("wondrilla_memories", JSON.stringify(state.memories));
                     renderMemories();
+                    syncPersonalizationToServer({ memories: state.memories });
                     showToast("All memories cleared");
                 }
             });
@@ -2035,14 +2358,34 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
             memoryToggle.addEventListener("change", (e) => {
                 state.memoryEnabled = e.target.checked;
                 localStorage.setItem("wondrilla_memory_enabled", state.memoryEnabled ? "true" : "false");
+                renderMemories();
+                syncPersonalizationToServer({ memoryEnabled: state.memoryEnabled });
                 showToast(state.memoryEnabled ? "Smart memory enabled" : "Smart memory paused");
             });
         }
 
         // Chat History Export (JSON & Markdown)
         const exportChatHistory = (format) => {
-            const history = state.history || [];
-            if (history.length === 0) {
+            saveCurrentConversation();
+            const convIndex = loadHistoryIndex();
+            const fullConversations = convIndex.map((conv) => {
+                const html = localStorage.getItem("wondrilla_conv_" + conv.id) || "";
+                const extracted = [];
+                if (html) {
+                    const tmp = document.createElement("div");
+                    tmp.innerHTML = html;
+                    tmp.querySelectorAll(".message").forEach((node) => {
+                        const isUser = node.classList.contains("user");
+                        const clone = node.cloneNode(true);
+                        clone.querySelectorAll(".message-meta, .message-actions, .copy-code-btn").forEach((el) => el.remove());
+                        const text = (clone.textContent || "").trim();
+                        if (text) extracted.push({ role: isUser ? "user" : "assistant", content: text });
+                    });
+                }
+                return { id: conv.id, title: conv.title, messages: extracted };
+            });
+
+            if (fullConversations.length === 0) {
                 showToast("No chat history to export");
                 return;
             }
@@ -2055,7 +2398,8 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
                 content = JSON.stringify({
                     exportedAt: new Date().toISOString(),
                     user: getUserName(loggedInUser),
-                    conversations: history,
+                    responseStyle: state.responseStyle,
+                    conversations: fullConversations,
                     memories: state.memories,
                     customInstructions: state.customInstructions
                 }, null, 2);
@@ -2068,12 +2412,11 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
                     `User: ${getUserName(loggedInUser)}`,
                     "\n---"
                 ];
-                history.forEach((conv, i) => {
+                fullConversations.forEach((conv, i) => {
                     lines.push(`\n## Conversation ${i + 1}: ${conv.title || "Untitled"}`);
-                    lines.push(`*Date: ${new Date(conv.updatedAt || Date.now()).toLocaleString()}*\n`);
                     (conv.messages || []).forEach(m => {
-                        const role = m.role === "user" ? "**User**" : `**Assistant (${m.model || "Wondrilla"})**`;
-                        lines.push(`${role}:\n${m.content || m.text || ""}\n`);
+                        const role = m.role === "user" ? "**User**" : "**Assistant**";
+                        lines.push(`${role}:\n${m.content || ""}\n`);
                     });
                     lines.push("\n---");
                 });
@@ -2155,35 +2498,77 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
             }
         });
 
-        // Personalization Custom Instructions Form Submit
+        // Personalization Style Preset Pills & Preferences Form
+        if (elements.personalizationStylePicker) {
+            elements.personalizationStylePicker.querySelectorAll(".style-preset-btn").forEach((btn) => {
+                btn.addEventListener("click", () => {
+                    const styleKey = btn.dataset.style || "default";
+                    setResponseStyle(styleKey, true);
+                    showToast(`Response style: ${STYLE_LABELS[styleKey] || styleKey}`);
+                });
+            });
+        }
+
+        if (elements.personalizationEnabled) {
+            elements.personalizationEnabled.addEventListener("change", () => {
+                state.customInstructions.enabled = elements.personalizationEnabled.checked;
+                localStorage.setItem("wondrilla_ci_enabled", state.customInstructions.enabled ? "true" : "false");
+                syncPersonalizationToServer({ enabled: state.customInstructions.enabled });
+                showToast(state.customInstructions.enabled ? "Custom preferences enabled" : "Custom preferences paused");
+            });
+        }
+
         if (elements.personalizationForm) {
             elements.personalizationForm.addEventListener("submit", async (e) => {
                 e.preventDefault();
+                const nameVal = elements.personalizationDisplayName ? elements.personalizationDisplayName.value.trim() : state.displayName;
                 const aboutVal = elements.personalizationAbout.value.trim();
                 const responseVal = elements.personalizationResponse.value.trim();
                 const enabledVal = elements.personalizationEnabled ? elements.personalizationEnabled.checked : true;
-                
-                showToast("Saving custom instructions...");
+
+                state.displayName = nameVal;
+                if (nameVal) {
+                    localStorage.setItem("wondrilla_custom_display_name", nameVal);
+                } else {
+                    localStorage.removeItem("wondrilla_custom_display_name");
+                }
+                localStorage.setItem("wondrilla_ci_about", aboutVal);
+                localStorage.setItem("wondrilla_ci_response", responseVal);
+                localStorage.setItem("wondrilla_ci_enabled", enabledVal ? "true" : "false");
+                state.customInstructions = {
+                    about: aboutVal,
+                    response: responseVal,
+                    enabled: enabledVal
+                };
+                updateProfileUI();
+                updatePlanUI();
+
+                showToast("Saving personalization preferences...");
                 try {
                     const res = await postJson("/api/user/personalization", {
                         userId: state.userId,
+                        email: loggedInUser ? loggedInUser.email : null,
                         about: aboutVal,
                         response: responseVal,
-                        enabled: enabledVal
+                        enabled: enabledVal,
+                        displayName: nameVal,
+                        responseStyle: state.responseStyle
                     });
                     if (res.ok) {
-                        state.customInstructions = {
-                            about: aboutVal,
-                            response: responseVal,
-                            enabled: enabledVal
-                        };
-                        showToast("Custom instructions saved successfully!");
+                        showToast("Personalization preferences saved!");
                     } else {
                         showToast(`Save failed: ${res.error}`);
                     }
                 } catch (err) {
-                    showToast(`Error saving: ${err.message}`);
+                    showToast(`Saved locally (${err.message})`);
                 }
+            });
+        }
+
+        const settingsMobileInfoBtn = document.getElementById("settings-mobile-info-btn");
+        if (settingsMobileInfoBtn) {
+            settingsMobileInfoBtn.addEventListener("click", () => {
+                showToast("Wondrilla AI • Every mind, one workspace");
             });
         }
 
@@ -2227,10 +2612,24 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
                 if (confirm("Are you sure you want to permanently clear all your chat history? This action cannot be undone.")) {
                     showToast("Clearing chat history...");
                     try {
-                        const res = await postJson("/api/messages/clear", { userId: state.userId });
+                        const res = await postJson("/api/messages/clear", {
+                            userId: state.userId,
+                            email: loggedInUser ? loggedInUser.email : null
+                        });
                         if (res.ok) {
+                            Object.keys(localStorage).forEach((k) => {
+                                if (k.startsWith("wondrilla_conv_")) localStorage.removeItem(k);
+                            });
+                            localStorage.removeItem("wondrilla_history_index");
+                            localStorage.removeItem("wondrilla_history");
+                            localStorage.removeItem("wondrilla_active_conv_id");
+                            localStorage.removeItem("wondrilla_messages");
+                            state.history = [];
+                            state.currentConversationId = null;
                             elements.messages.innerHTML = "";
                             elements.welcomeState.classList.remove("hidden");
+                            document.documentElement.classList.remove("has-active-chat");
+                            renderHistory();
                             showToast("All conversations cleared successfully!");
                             closeModals();
                         } else {
@@ -2249,8 +2648,14 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
                 if (confirm("WARNING: Are you sure you want to delete your Wondrilla account? All profile details, settings, and chat history will be permanently deleted. This action cannot be undone.")) {
                     showToast("Deleting account...");
                     try {
-                        const res = await postJson("/api/user/delete", { userId: state.userId });
+                        const res = await postJson("/api/user/delete", {
+                            userId: state.userId,
+                            email: loggedInUser ? loggedInUser.email : null
+                        });
                         if (res.ok) {
+                            Object.keys(localStorage).forEach((k) => {
+                                if (k.startsWith("wondrilla_")) localStorage.removeItem(k);
+                            });
                             showToast("Account deleted successfully.");
                             handleLogout();
                             closeModals();
@@ -2261,202 +2666,6 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
                         showToast(`Error: ${err.message}`);
                     }
                 }
-            });
-        }
-
-        // Claude-style Add Connector Dropdown Handlers
-        const addConnectorBtn = document.getElementById("add-connector-btn");
-        const addConnectorMenu = document.getElementById("add-connector-menu");
-        const browseConnectorsItem = document.getElementById("browse-connectors-item");
-        const addCustomConnectorItem = document.getElementById("add-custom-connector-item");
-
-        if (addConnectorBtn && addConnectorMenu) {
-            addConnectorBtn.addEventListener("click", (e) => {
-                e.stopPropagation();
-                addConnectorMenu.classList.toggle("hidden");
-            });
-
-            document.addEventListener("click", (e) => {
-                if (addConnectorMenu && !addConnectorMenu.contains(e.target) && e.target !== addConnectorBtn) {
-                    addConnectorMenu.classList.add("hidden");
-                }
-            });
-        }
-
-        if (browseConnectorsItem) {
-            browseConnectorsItem.addEventListener("click", () => {
-                if (addConnectorMenu) addConnectorMenu.classList.add("hidden");
-                const grid = document.querySelector(".featured-connectors-section");
-                if (grid) grid.scrollIntoView({ behavior: "smooth" });
-            });
-        }
-
-        if (addCustomConnectorItem) {
-            addCustomConnectorItem.addEventListener("click", () => {
-                if (addConnectorMenu) addConnectorMenu.classList.add("hidden");
-                const customConnectorModal = document.getElementById("custom-connector-modal");
-                if (customConnectorModal) {
-                    customConnectorModal.classList.remove("hidden");
-                    const nameInput = document.getElementById("modal-mcp-name");
-                    if (nameInput) setTimeout(() => nameInput.focus(), 100);
-                }
-            });
-        }
-
-        const customConnectorModal = document.getElementById("custom-connector-modal");
-        const customConnectorClose = document.getElementById("custom-connector-close");
-        const customConnectorCancelBtn = document.getElementById("custom-connector-cancel-btn");
-        const customConnectorModalForm = document.getElementById("custom-connector-modal-form");
-        const modalMcpType = document.getElementById("modal-mcp-type");
-        const modalMcpCmdFields = document.getElementById("modal-mcp-command-fields");
-        const modalMcpSseFields = document.getElementById("modal-mcp-sse-fields");
-
-        if (modalMcpType) {
-            modalMcpType.addEventListener("change", () => {
-                const isSse = modalMcpType.value === "sse";
-                if (modalMcpCmdFields) modalMcpCmdFields.classList.toggle("hidden", isSse);
-                if (modalMcpSseFields) modalMcpSseFields.classList.toggle("hidden", !isSse);
-            });
-        }
-
-        const closeCustomConnectorModal = (e) => {
-            if (e) e.stopPropagation();
-            if (customConnectorModal) customConnectorModal.classList.add("hidden");
-        };
-
-        if (customConnectorClose) customConnectorClose.addEventListener("click", closeCustomConnectorModal);
-        if (customConnectorCancelBtn) customConnectorCancelBtn.addEventListener("click", closeCustomConnectorModal);
-        if (customConnectorModal) {
-            customConnectorModal.addEventListener("click", (e) => {
-                if (e.target === customConnectorModal) {
-                    e.stopPropagation();
-                    closeCustomConnectorModal(e);
-                }
-            });
-        }
-
-        const mcpConnectCloseBtn = document.getElementById("mcp-connect-close");
-        const mcpConnectModal = document.getElementById("mcp-connect-modal");
-        if (mcpConnectCloseBtn && mcpConnectModal) {
-            mcpConnectCloseBtn.addEventListener("click", (e) => {
-                e.stopPropagation();
-                mcpConnectModal.classList.add("hidden");
-            });
-        }
-
-        if (customConnectorModalForm) {
-            customConnectorModalForm.addEventListener("submit", async (e) => {
-                e.preventDefault();
-                const name = document.getElementById("modal-mcp-name").value.trim();
-                const type = document.getElementById("modal-mcp-type").value;
-                const command = document.getElementById("modal-mcp-command").value.trim();
-                const argsStr = document.getElementById("modal-mcp-args").value.trim();
-                const envStr = document.getElementById("modal-mcp-env").value.trim();
-                const url = document.getElementById("modal-mcp-url").value.trim();
-
-                let args = [];
-                if (argsStr) args = argsStr.split(",").map(a => a.trim()).filter(Boolean);
-
-                let env = {};
-                if (envStr) {
-                    try {
-                        env = JSON.parse(envStr);
-                    } catch (err) {
-                        showToast("Invalid Environment Variables JSON format");
-                        return;
-                    }
-                }
-
-                showToast(`Connecting custom connector '${name}'...`);
-
-                try {
-                    const payload = { name, type, command, args, env, url, userId: state.userId };
-                    const res = await postJson("/api/mcp/add", payload);
-                    if (res.ok) {
-                        showToast(`Custom Connector '${name}' connected successfully!`);
-                        closeCustomConnectorModal();
-                        customConnectorModalForm.reset();
-                        fetchMcpServers();
-                    } else {
-                        showToast(`Failed to connect server: ${res.error}`);
-                    }
-                } catch (err) {
-                    showToast(`Error: ${err.message}`);
-                }
-            });
-        }
-
-        // Anthropic Claude-style Filter Pills & Search Handlers
-        const categoryPills = document.querySelectorAll(".category-pill");
-        const connectorSearchInput = document.getElementById("connector-search-input");
-        const featuredSection = document.getElementById("featured-connectors-section");
-        const connectedContainer = document.getElementById("connected-connectors-container");
-
-        let currentFilter = "all";
-
-        const applyConnectorFilter = () => {
-            const query = (connectorSearchInput?.value || "").toLowerCase().trim();
-            const cards = document.querySelectorAll(".connector-card");
-
-            cards.forEach(card => {
-                const name = (card.querySelector("h5")?.textContent || "").toLowerCase();
-                const desc = (card.querySelector("p")?.textContent || "").toLowerCase();
-                const matchesQuery = !query || name.includes(query) || desc.includes(query);
-                const isConnected = card.classList.contains("connected") || card.querySelector(".connector-btn")?.textContent.trim() === "Connected";
-
-                let matchesFilter = true;
-                if (currentFilter === "connected") matchesFilter = isConnected;
-                else if (currentFilter === "not-connected") matchesFilter = !isConnected;
-
-                card.style.display = (matchesQuery && matchesFilter) ? "flex" : "none";
-            });
-
-            if (connectedContainer) {
-                if (currentFilter === "connected") {
-                    connectedContainer.classList.remove("hidden");
-                    if (featuredSection) featuredSection.style.display = "none";
-                } else if (currentFilter === "not-connected") {
-                    connectedContainer.classList.add("hidden");
-                    if (featuredSection) featuredSection.style.display = "block";
-                } else {
-                    connectedContainer.classList.remove("hidden");
-                    if (featuredSection) featuredSection.style.display = "block";
-                }
-            }
-        };
-
-        categoryPills.forEach(pill => {
-            pill.addEventListener("click", () => {
-                categoryPills.forEach(p => p.classList.remove("active"));
-                pill.classList.add("active");
-                currentFilter = pill.getAttribute("data-filter") || pill.getAttribute("data-category") || "all";
-                applyConnectorFilter();
-            });
-        });
-
-        if (connectorSearchInput) {
-            connectorSearchInput.addEventListener("input", applyConnectorFilter);
-        }
-
-        // Dedicated Tool Tester Modal Handlers
-        const openToolTesterBtn = document.getElementById("open-tool-tester-btn");
-        const toolTesterModal = document.getElementById("tool-tester-modal");
-        const toolTesterClose = document.getElementById("tool-tester-close");
-
-        const closeToolTesterModal = (e) => {
-            if (e) e.stopPropagation();
-            if (toolTesterModal) toolTesterModal.classList.add("hidden");
-        };
-
-        if (openToolTesterBtn && toolTesterModal) {
-            openToolTesterBtn.addEventListener("click", () => {
-                toolTesterModal.classList.remove("hidden");
-            });
-        }
-        if (toolTesterClose) toolTesterClose.addEventListener("click", closeToolTesterModal);
-        if (toolTesterModal) {
-            toolTesterModal.addEventListener("click", (e) => {
-                if (e.target === toolTesterModal) closeToolTesterModal(e);
             });
         }
     }
@@ -2766,20 +2975,182 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
         return false;
     }
 
+    async function syncPersonalizationToServer(patch = {}) {
+        if (!state.userId && !(loggedInUser && loggedInUser.email)) return;
+        try {
+            await postJson("/api/user/personalization", {
+                userId: state.userId,
+                email: loggedInUser ? loggedInUser.email : null,
+                ...patch
+            });
+        } catch (err) {
+            console.warn("Personalization sync fallback to local:", err.message);
+        }
+    }
+
+    function setResponseStyle(styleKey, shouldSync = false) {
+        const clean = STYLE_LABELS[styleKey] ? styleKey : "default";
+        state.responseStyle = clean;
+        try { localStorage.setItem("wondrilla_response_style", clean); } catch (e) {}
+
+        if (elements.composerStyleLabel) {
+            elements.composerStyleLabel.textContent = STYLE_LABELS[clean] || "Balanced";
+        }
+        if (elements.personalizationStylePicker) {
+            elements.personalizationStylePicker.querySelectorAll(".style-preset-btn").forEach((btn) => {
+                btn.classList.toggle("active", (btn.dataset.style || "default") === clean);
+            });
+        }
+        if (shouldSync) {
+            syncPersonalizationToServer({ responseStyle: clean });
+        }
+    }
+
+    function getLibraryBookmarks() {
+        try {
+            const parsed = JSON.parse(localStorage.getItem("wondrilla_library_bookmarks") || "[]");
+            return Array.isArray(parsed) ? parsed : [];
+        } catch {
+            return [];
+        }
+    }
+
+    function saveLibraryBookmark(item) {
+        const items = getLibraryBookmarks();
+        items.unshift({
+            id: "lib_" + Date.now(),
+            title: String(item.title || "Saved response").slice(0, 70),
+            text: String(item.text || "").slice(0, 8000),
+            modelName: String(item.modelName || "Wondrilla"),
+            savedAt: new Date().toISOString()
+        });
+        const trimmed = items.slice(0, 40);
+        try { localStorage.setItem("wondrilla_library_bookmarks", JSON.stringify(trimmed)); } catch (e) {}
+    }
+
+    async function renderLibrary() {
+        const grid = elements.libraryGrid || document.querySelector(".library-grid");
+        if (!grid) return;
+
+        const starterTemplates = [
+            {
+                badge: "Template",
+                title: "Debug & Root-Cause Analyzer",
+                subtitle: "Paste error stack traces and get exact root causes",
+                prompt: "Analyze this bug systematically: explain the root cause, edge cases, and provide the minimal clean fix."
+            },
+            {
+                badge: "Template",
+                title: "Clean Architecture Review",
+                subtitle: "Evaluate security, performance & maintainability",
+                prompt: "Review the following architecture for security gaps, failure modes, and concrete simplification opportunities."
+            },
+            {
+                badge: "Template",
+                title: "Concise Executive Summary",
+                subtitle: "Turn long notes into clear decisions & action items",
+                prompt: "Summarize these notes into: 1) Key Takeaways, 2) Decisions Made, 3) Next Actions with Owners."
+            }
+        ];
+
+        const bookmarks = getLibraryBookmarks();
+        let savedImages = [];
+        if (state.userId) {
+            try {
+                const imgRes = await fetchJson(`/api/images?userId=${encodeURIComponent(state.userId)}`);
+                if (imgRes.ok && Array.isArray(imgRes.images)) {
+                    savedImages = imgRes.images.slice(0, 6);
+                }
+            } catch (e) {}
+        }
+
+        const cardsHtml = [];
+
+        bookmarks.forEach((bm, idx) => {
+            cardsHtml.push(`
+                <article class="library-card library-bookmark-card">
+                    <span>Saved • ${escapeHtml(bm.modelName)}</span>
+                    <strong>${escapeHtml(bm.title)}</strong>
+                    <small>${escapeHtml(bm.text.slice(0, 120))}${bm.text.length > 120 ? "..." : ""}</small>
+                    <div class="library-card-actions">
+                        <button type="button" class="library-card-btn" data-lib-copy="${idx}">Copy</button>
+                        <button type="button" class="library-card-btn" data-lib-delete="${escapeHtml(bm.id)}">Remove</button>
+                    </div>
+                </article>
+            `);
+        });
+
+        savedImages.forEach((img) => {
+            const safeSrc = sanitizeSafeUrl(img.image_url);
+            cardsHtml.push(`
+                <article class="library-card">
+                    <span>Generated Image</span>
+                    <strong>${escapeHtml((img.prompt || "AI Artwork").slice(0, 60))}</strong>
+                    ${safeSrc !== "#" ? `<img src="${safeSrc}" alt="${escapeHtml(img.prompt || "Generated artwork")}" loading="lazy" style="width:100%;max-height:150px;object-fit:cover;border-radius:8px;margin-top:8px;">` : ""}
+                </article>
+            `);
+        });
+
+        starterTemplates.forEach((tpl, idx) => {
+            cardsHtml.push(`
+                <article class="library-card">
+                    <span>0${idx + 1} • ${escapeHtml(tpl.badge)}</span>
+                    <strong>${escapeHtml(tpl.title)}</strong>
+                    <small>${escapeHtml(tpl.subtitle)}</small>
+                    <div class="library-card-actions">
+                        <button type="button" class="library-card-btn" data-lib-use-tpl="${idx}">Use in Chat</button>
+                    </div>
+                </article>
+            `);
+        });
+
+        grid.innerHTML = cardsHtml.join("");
+
+        grid.querySelectorAll("[data-lib-use-tpl]").forEach((btn) => {
+            btn.addEventListener("click", () => {
+                const tpl = starterTemplates[Number(btn.dataset.libUseTpl)];
+                if (tpl) {
+                    setView("chat");
+                    elements.promptInput.value = tpl.prompt + "\n\n";
+                    autoResize();
+                    elements.promptInput.focus();
+                }
+            });
+        });
+
+        grid.querySelectorAll("[data-lib-copy]").forEach((btn) => {
+            btn.addEventListener("click", () => {
+                const bm = bookmarks[Number(btn.dataset.libCopy)];
+                if (bm && navigator.clipboard) {
+                    navigator.clipboard.writeText(bm.text).then(() => showToast("Saved response copied"));
+                }
+            });
+        });
+
+        grid.querySelectorAll("[data-lib-delete]").forEach((btn) => {
+            btn.addEventListener("click", () => {
+                const next = getLibraryBookmarks().filter((b) => b.id !== btn.dataset.libDelete);
+                localStorage.setItem("wondrilla_library_bookmarks", JSON.stringify(next));
+                renderLibrary();
+                showToast("Removed from Library");
+            });
+        });
+    }
+
     function getUserName(user) {
-        const customName = localStorage.getItem("wondrilla_custom_display_name");
+        const customName = state.displayName || localStorage.getItem("wondrilla_custom_display_name");
         if (customName && customName.trim()) return customName.trim();
-        if (!user) return "Sonu Kumar";
-        return user.user_metadata?.display_name || 
-               user.user_metadata?.full_name || 
-               user.user_metadata?.name || 
-               user.user_metadata?.user_name || 
-               (user.email ? user.email.split("@")[0] : "Sonu Kumar");
+        if (!user) return "Guest User";
+        return user.user_metadata?.display_name ||
+               user.user_metadata?.full_name ||
+               user.user_metadata?.name ||
+               user.user_metadata?.user_name ||
+               (user.email ? user.email.split("@")[0] : "Guest User");
     }
 
     function getUserInitials(user) {
         const name = getUserName(user);
-        if (name) {
+        if (name && name !== "Guest User") {
             const parts = name.trim().split(/\s+/).filter(Boolean);
             if (parts.length >= 2) {
                 return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
@@ -2790,17 +3161,14 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
             }
         }
         if (user && user.email) {
-            if (user.email.toLowerCase().includes("swarnya") || user.email.toLowerCase().includes("sonu")) {
-                return "SK";
-            }
             const emailPrefix = user.email.split("@")[0];
             const parts = emailPrefix.split(/[._-]+/).filter(Boolean);
             if (parts.length >= 2) {
                 return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
             }
-            return emailPrefix.slice(0, 2).toUpperCase();
+            return emailPrefix.slice(0, 2).toUpperCase() || "U";
         }
-        return "SK";
+        return "G";
     }
 
     function renderMemories() {
@@ -2840,19 +3208,21 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
                     state.memories.splice(idx, 1);
                     localStorage.setItem("wondrilla_memories", JSON.stringify(state.memories));
                     renderMemories();
+                    syncPersonalizationToServer({ memories: state.memories });
                     showToast("Memory deleted");
                 }
             });
         });
     }
 
-    function openProfileModal() {
-        const user = loggedInUser || { email: localStorage.getItem("wondrilla_email") || "alrckle@gmail.com" };
+    function updateProfileUI() {
+        const user = loggedInUser || (localStorage.getItem("wondrilla_email") ? { email: localStorage.getItem("wondrilla_email") } : null);
         const displayName = getUserName(user);
-        if (elements.profileEmail) elements.profileEmail.textContent = user.email || "alrckle@gmail.com";
+        if (elements.profileEmail) {
+            elements.profileEmail.textContent = user && user.email ? user.email : "Sign in to sync chats & preferences";
+        }
         if (elements.profileName) elements.profileName.textContent = displayName;
-        
-        // Large Avatar Initials & Header Sync
+
         const initials = getUserInitials(user);
         const avatarLarge = document.getElementById("profile-avatar-large");
         if (avatarLarge) avatarLarge.textContent = initials;
@@ -2862,17 +3232,15 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
         if (mobileHeroName) mobileHeroName.textContent = displayName;
         const sidebarAvatar = document.getElementById("sidebar-avatar");
         if (sidebarAvatar) sidebarAvatar.textContent = initials;
-        
-        // Plan & Badge
+
         const planName = state.plan.charAt(0).toUpperCase() + state.plan.slice(1);
         if (elements.profilePlan) elements.profilePlan.textContent = planName + " Plan";
         const profilePlanTitle = document.getElementById("profile-plan-title");
         if (profilePlanTitle) profilePlanTitle.textContent = planName + " Plan";
 
-        // Showcase Card in Settings
         const showcasePlanTitle = document.getElementById("showcase-plan-title");
         if (showcasePlanTitle) showcasePlanTitle.textContent = `Wondrilla ${planName} Plan`;
-        
+
         const showcasePlanDesc = document.getElementById("showcase-plan-desc");
         if (showcasePlanDesc) {
             if (state.plan === "studio") {
@@ -2880,7 +3248,7 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
             } else if (state.plan === "pro") {
                 showcasePlanDesc.textContent = "Full access to 9 flagship models, concurrent comparison, and persistent memory.";
             } else {
-                showcasePlanDesc.textContent = "Explore Wondrilla with standard models and 20 monthly messages.";
+                showcasePlanDesc.textContent = "Get started with multi-model AI chat, custom instructions, and smart memory.";
             }
         }
 
@@ -2904,9 +3272,9 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
             } else {
                 showcasePlanPerks.innerHTML = `
                     <div class="plan-perk-item">${checkIcon} <span>20 Messages / Month</span></div>
-                    <div class="plan-perk-item">${checkIcon} <span>Standard Model Access</span></div>
-                    <div class="plan-perk-item">${checkIcon} <span>Single Model Chat</span></div>
-                    <div class="plan-perk-item">${checkIcon} <span>Conversation History</span></div>
+                    <div class="plan-perk-item">${checkIcon} <span>Multi-Model Routing</span></div>
+                    <div class="plan-perk-item">${checkIcon} <span>Custom Instructions &amp; Styles</span></div>
+                    <div class="plan-perk-item">${checkIcon} <span>Smart Memory</span></div>
                 `;
             }
         }
@@ -2915,7 +3283,7 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
         if (managePlanBtn) {
             managePlanBtn.textContent = state.plan === "free" ? "Upgrade Plan" : "Change Plan";
         }
-        
+
         const badgePro = document.getElementById("profile-badge-pro");
         const mobileHeroBadge = document.getElementById("mobile-hero-badge");
         const navPlanLabel = document.getElementById("nav-plan-label");
@@ -2930,9 +3298,9 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
             badgeClass = "profile-badge studio";
             badgeHtml = '<i class="dot" style="background:#c084fc; box-shadow: 0 0 8px #c084fc;"></i>Studio Member';
         } else if (state.plan === "free") {
-            badgeText = "Free Member";
+            badgeText = "Free Plan";
             badgeClass = "profile-badge free";
-            badgeHtml = "Free Plan";
+            badgeHtml = '<i class="dot"></i>Free Plan';
         }
 
         if (badgePro) {
@@ -2942,8 +3310,27 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
         if (mobileHeroBadge) mobileHeroBadge.textContent = badgeText;
         if (navPlanLabel) navPlanLabel.textContent = badgeText;
         if (usageTierName) usageTierName.textContent = planName + " Tier";
-        
-        // Usage progress bar & executive meters
+
+        const workspacePersonalDesc = document.getElementById("workspace-personal-desc");
+        if (workspacePersonalDesc) {
+            workspacePersonalDesc.textContent = `Default workspace for ${displayName} • ${planName} Tier • Single User`;
+        }
+
+        const usageFooterTitle = document.getElementById("usage-footer-title");
+        const usageFooterDesc = document.getElementById("usage-footer-desc");
+        const usageUpgradeBtn = document.getElementById("usage-upgrade-btn");
+        if (usageFooterTitle && usageFooterDesc && usageUpgradeBtn) {
+            if (state.plan === "studio") {
+                usageFooterTitle.textContent = "Studio Plan Active";
+                usageFooterDesc.textContent = "You have 10,000 pooled monthly messages and priority multi-model access.";
+                usageUpgradeBtn.textContent = "Manage Plan";
+            } else {
+                usageFooterTitle.textContent = "Need higher pooled limits?";
+                usageFooterDesc.textContent = "Upgrade to Pro or Studio for up to 10,000 pooled messages and team collaboration.";
+                usageUpgradeBtn.textContent = "Explore Plans";
+            }
+        }
+
         const limit = planLimit();
         const used = state.used || 0;
         const remaining = Math.max(0, limit - used);
@@ -2957,13 +3344,13 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
         if (profileLimitSmall) profileLimitSmall.textContent = `/ ${limit.toLocaleString()} messages`;
 
         const usagePercentBadge = document.getElementById("usage-percent-badge");
-        if (usagePercentBadge) usagePercentBadge.textContent = `${percentage.toFixed(0)}% Used`;
+        if (usagePercentBadge) usagePercentBadge.textContent = `${pctRemaining}% available`;
 
         const usageGaugeStat = document.getElementById("usage-gauge-stat");
         if (usageGaugeStat) usageGaugeStat.innerHTML = `${used.toLocaleString()} <small>/ ${limit.toLocaleString()}</small>`;
 
         const usageGaugeSub = document.getElementById("usage-gauge-sub");
-        if (usageGaugeSub) usageGaugeSub.textContent = `${remaining.toLocaleString()} messages remaining in your ${planName} cycle (${pctRemaining}% balance)`;
+        if (usageGaugeSub) usageGaugeSub.textContent = `${remaining.toLocaleString()} messages remaining on your ${planName} plan (${pctRemaining}% available)`;
 
         const usageGaugeFill = document.getElementById("usage-gauge-fill");
         if (usageGaugeFill) usageGaugeFill.style.width = `${percentage}%`;
@@ -2974,15 +3361,29 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
         const navUsageLabel = document.getElementById("nav-usage-label");
         if (navUsageLabel) navUsageLabel.textContent = `${used.toLocaleString()} / ${limit.toLocaleString()}`;
 
-        // Custom Instructions
+        const logoutBtn = document.getElementById("logout-btn");
+        if (logoutBtn) {
+            const labelSpan = logoutBtn.querySelector(".btn-text");
+            if (isUserLoggedIn()) {
+                if (labelSpan) labelSpan.textContent = "Sign Out";
+                logoutBtn.dataset.mode = "logout";
+            } else {
+                if (labelSpan) labelSpan.textContent = "Sign In / Create Account";
+                logoutBtn.dataset.mode = "signin";
+            }
+        }
+
+        if (elements.personalizationDisplayName) elements.personalizationDisplayName.value = displayName === "Guest User" ? "" : displayName;
         if (elements.personalizationAbout) elements.personalizationAbout.value = state.customInstructions.about || "";
         if (elements.personalizationResponse) elements.personalizationResponse.value = state.customInstructions.response || "";
         if (elements.personalizationEnabled) elements.personalizationEnabled.checked = state.customInstructions.enabled !== false;
+        setResponseStyle(state.responseStyle, false);
 
-        // Render Memories
         renderMemories();
+    }
 
-        // Reset Settings tab to Profile
+    function openProfileModal() {
+        updateProfileUI();
         if (elements.settingsProfileBtn) elements.settingsProfileBtn.click();
         const manageBtn = document.getElementById("profile-manage-plan-btn");
         if (manageBtn && !manageBtn._bound) {
@@ -2992,7 +3393,19 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
                 openModal(elements.pricingModal);
             });
         }
-        
+
+        const logoutBtn = document.getElementById("logout-btn");
+        if (logoutBtn && !logoutBtn._authActionBound) {
+            logoutBtn._authActionBound = true;
+            logoutBtn.addEventListener("click", (e) => {
+                if (logoutBtn.dataset.mode === "signin") {
+                    e.stopImmediatePropagation();
+                    closeModals();
+                    openModal(elements.authModal);
+                }
+            }, true);
+        }
+
         openModal(elements.profileModal);
     }
 
@@ -3032,6 +3445,15 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
         if (themeText) {
             themeText.textContent = useLight ? "Appearance: Light ☀️" : "Appearance: Dark 🌙";
         }
+
+        const expectedLogo = useLight ? "assets/wondrilla-logo-light.png" : "assets/wondrilla-logo-transparent.png";
+        document.querySelectorAll(".brand-logo-img").forEach((img) => {
+            if (img.getAttribute("src") !== expectedLogo) img.setAttribute("src", expectedLogo);
+        });
+        document.querySelectorAll(".loading-logo-img").forEach((img) => {
+            const loadingSrc = useLight ? "assets/wondrilla-logo-light.png" : "assets/wondrilla-logo-dark.png";
+            if (img.getAttribute("src") !== loadingSrc) img.setAttribute("src", loadingSrc);
+        });
     }
 
     // Set up auto listener for system theme changes
@@ -3104,6 +3526,21 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
         syncUserAndHistory();
     }
 
+    function ensureGuestInitialized() {
+        loggedInUser = null;
+        initUserId();
+        initUserId();
+    loadHistory();
+        renderHistory();
+        updatePlanUI();
+        updateProfileUI();
+        const savedConvId = localStorage.getItem("wondrilla_active_conv_id");
+        if (savedConvId && (!elements.messages || elements.messages.children.length === 0)) {
+            loadConversation(savedConvId);
+        }
+        syncUserAndHistory();
+    }
+
     function handleUserLogoutState() {
         loggedInUser = null;
         state.userId = null;
@@ -3111,6 +3548,10 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
         state.used = 0;
         state.history = [];
         state.currentConversationId = null;
+        state.displayName = "";
+        state.responseStyle = "default";
+        state.customInstructions = { about: "", response: "", enabled: true };
+        state.memories = [];
 
         const avatarEl = elements.profileRow ? elements.profileRow.querySelector(".avatar") : null;
         const strongEl = elements.profileRow ? elements.profileRow.querySelector("strong") : null;
@@ -3128,6 +3569,12 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
             localStorage.removeItem("wondrilla_plan");
             localStorage.removeItem("wondrilla_active_conv_id");
             localStorage.removeItem("wondrilla_messages");
+            localStorage.removeItem("wondrilla_custom_display_name");
+            localStorage.removeItem("wondrilla_response_style");
+            localStorage.removeItem("wondrilla_ci_about");
+            localStorage.removeItem("wondrilla_ci_response");
+            localStorage.removeItem("wondrilla_ci_enabled");
+            localStorage.removeItem("wondrilla_memories");
         } catch (e) {}
 
         if (elements.messages) elements.messages.innerHTML = "";
@@ -3136,6 +3583,7 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 
         renderHistory();
         updatePlanUI();
+        updateProfileUI();
     }
 
     function hideAppLoadingScreen() {
@@ -3152,6 +3600,7 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
         try {
             const config = await fetchJson("/api/supabase/config");
             if (config.ok && config.url && config.publishableKey) {
+                const { createClient } = await import("https://esm.sh/@supabase/supabase-js@2");
                 supabaseClient = createClient(config.url, config.publishableKey);
                 console.log("Supabase Client SDK initialized!");
                 
@@ -3166,13 +3615,13 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
                             if (parsedUser && parsedUser.email) {
                                 handleUserLogin(parsedUser);
                             } else {
-                                handleUserLogoutState();
+                                ensureGuestInitialized();
                             }
                         } else {
-                            handleUserLogoutState();
+                            ensureGuestInitialized();
                         }
                     } catch (e) {
-                        handleUserLogoutState();
+                        ensureGuestInitialized();
                     }
                 }
                 
@@ -3193,12 +3642,13 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
                     if (savedAuthUser) {
                         const parsedUser = JSON.parse(savedAuthUser);
                         if (parsedUser && parsedUser.email) handleUserLogin(parsedUser);
-                        else handleUserLogoutState();
-                    } else handleUserLogoutState();
-                } catch (e) { handleUserLogoutState(); }
+                        else ensureGuestInitialized();
+                    } else ensureGuestInitialized();
+                } catch (e) { ensureGuestInitialized(); }
             }
         } catch (error) {
             console.error("Failed to init Supabase Auth:", error);
+            ensureGuestInitialized();
         }
     }
 
@@ -3262,6 +3712,24 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
                     response: userData.user.custom_instructions_response || "",
                     enabled: userData.user.custom_instructions_enabled !== false
                 };
+                if (userData.user.display_name) {
+                    state.displayName = userData.user.display_name;
+                    try { localStorage.setItem("wondrilla_custom_display_name", state.displayName); } catch (e) {}
+                }
+                if (userData.user.response_style) {
+                    setResponseStyle(userData.user.response_style, false);
+                }
+                if (Array.isArray(userData.user.memories_json)) {
+                    state.memories = userData.user.memories_json;
+                    try { localStorage.setItem("wondrilla_memories", JSON.stringify(state.memories)); } catch (e) {}
+                }
+                if (userData.user.memory_enabled !== undefined) {
+                    state.memoryEnabled = userData.user.memory_enabled !== false;
+                    try { localStorage.setItem("wondrilla_memory_enabled", state.memoryEnabled ? "true" : "false"); } catch (e) {}
+                }
+                localStorage.setItem("wondrilla_ci_about", state.customInstructions.about);
+                localStorage.setItem("wondrilla_ci_response", state.customInstructions.response);
+                localStorage.setItem("wondrilla_ci_enabled", state.customInstructions.enabled ? "true" : "false");
                 localStorage.setItem("wondrilla_plan", state.plan);
                 updateUsage();
                 updatePlanUI();
@@ -3293,6 +3761,13 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
                         }
                     }
 
+                    const currentConvEntry = state.currentConversationId
+                        ? loadHistoryIndex().find(h => h.id === state.currentConversationId)
+                        : null;
+                    if (currentConvEntry && !remoteConvs.some(c => c.id === currentConvEntry.id)) {
+                        remoteConvs.unshift({ id: currentConvEntry.id, title: currentConvEntry.title, updated_at: new Date().toISOString() });
+                    }
+
                     const historyIndex = remoteConvs
                         .filter(c => c && c.id && c.title && !isDummyTitle(c.title))
                         .map(c => ({ id: c.id, title: c.title }));
@@ -3305,10 +3780,11 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
                 }
             }
 
+            const hasLiveChatInDom = Boolean(state.activeAbortController || (elements.messages && elements.messages.children.length > 0));
             const savedConvId = localStorage.getItem("wondrilla_active_conv_id");
             const historyIdx = loadHistoryIndex();
-            const targetConvId = state.currentConversationId || savedConvId || (historyIdx[0] ? historyIdx[0].id : null);
-            if (targetConvId) {
+            const targetConvId = savedConvId || (historyIdx[0] ? historyIdx[0].id : null);
+            if (targetConvId && !hasLiveChatInDom && !state.currentConversationId) {
                 await loadConversation(targetConvId);
             }
         } catch (error) {
@@ -3489,8 +3965,10 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
                 addMenu.classList.toggle("hidden");
             });
 
-            document.addEventListener("click", () => {
-                addMenu.classList.add("hidden");
+            document.addEventListener("click", (e) => {
+                if (!addMenu.contains(e.target) && e.target !== addBtn) {
+                    addMenu.classList.add("hidden");
+                }
             });
         }
 
@@ -3505,20 +3983,67 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
         if (customItem && customModal) {
             customItem.addEventListener("click", () => {
                 if (addMenu) addMenu.classList.add("hidden");
-                openModal(customModal);
+                customModal.classList.remove("hidden");
+                const nameInput = document.getElementById("modal-mcp-name");
+                if (nameInput) setTimeout(() => nameInput.focus(), 60);
             });
         }
 
-        if (customClose && customModal) {
-            customClose.addEventListener("click", () => {
-                closeModal(customModal);
+        const customCancelBtn = document.getElementById("custom-connector-cancel-btn");
+        const hideCustomConnector = () => {
+            if (customModal) customModal.classList.add("hidden");
+        };
+        if (customClose) customClose.addEventListener("click", hideCustomConnector);
+        if (customCancelBtn) customCancelBtn.addEventListener("click", hideCustomConnector);
+        if (customModal) {
+            customModal.addEventListener("click", (e) => {
+                if (e.target === customModal) hideCustomConnector();
+            });
+        }
+
+        const mcpConnectCloseBtn = document.getElementById("mcp-connect-close");
+        const mcpConnectModalEl = document.getElementById("mcp-connect-modal");
+        if (mcpConnectCloseBtn && mcpConnectModalEl) {
+            mcpConnectCloseBtn.addEventListener("click", (e) => {
+                e.stopPropagation();
+                mcpConnectModalEl.classList.add("hidden");
+            });
+        }
+
+        const openToolTesterBtn = document.getElementById("open-tool-tester-btn");
+        const toolTesterModalEl = document.getElementById("tool-tester-modal");
+        const toolTesterCloseBtn = document.getElementById("tool-tester-close");
+        if (openToolTesterBtn && toolTesterModalEl) {
+            openToolTesterBtn.addEventListener("click", async () => {
+                await refreshMcpServersList();
+                populateTesterDropdowns();
+                toolTesterModalEl.classList.remove("hidden");
+            });
+        }
+        if (toolTesterCloseBtn && toolTesterModalEl) {
+            toolTesterCloseBtn.addEventListener("click", () => toolTesterModalEl.classList.add("hidden"));
+        }
+        if (toolTesterModalEl) {
+            toolTesterModalEl.addEventListener("click", (e) => {
+                if (e.target === toolTesterModalEl) toolTesterModalEl.classList.add("hidden");
+            });
+        }
+
+        const discoveryToggle = document.getElementById("connector-discovery-toggle");
+        if (discoveryToggle) {
+            discoveryToggle.checked = localStorage.getItem("wondrilla_connector_discovery") !== "false";
+            discoveryToggle.addEventListener("change", () => {
+                localStorage.setItem("wondrilla_connector_discovery", discoveryToggle.checked ? "true" : "false");
+                const featuredSec = document.getElementById("featured-connectors-section");
+                if (featuredSec) featuredSec.classList.toggle("hidden", !discoveryToggle.checked);
+                showToast(discoveryToggle.checked ? "Connector discovery enabled" : "Connector directory hidden");
             });
         }
 
         if (customForm) {
             const modalTypeSelect = document.getElementById("modal-mcp-type");
-            const modalCommandGroup = document.getElementById("modal-mcp-command-group");
-            const modalSseGroup = document.getElementById("modal-mcp-sse-group");
+            const modalCommandGroup = document.getElementById("modal-mcp-command-fields");
+            const modalSseGroup = document.getElementById("modal-mcp-sse-fields");
 
             if (modalTypeSelect && modalCommandGroup && modalSseGroup) {
                 modalTypeSelect.addEventListener("change", (e) => {
@@ -3532,6 +4057,7 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
                 e.preventDefault();
                 const name = document.getElementById("modal-mcp-name").value.trim();
                 const type = modalTypeSelect ? modalTypeSelect.value : "command";
+                if (!name) return;
 
                 let config = {};
                 if (type === "command") {
@@ -3546,7 +4072,12 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 
                     let env = {};
                     if (envStr) {
-                        try { env = JSON.parse(envStr); } catch (err) {}
+                        try {
+                            env = JSON.parse(envStr);
+                        } catch (err) {
+                            showToast("Invalid Environment Variables JSON");
+                            return;
+                        }
                     }
                     config = { command, args, env };
                 } else {
@@ -3559,11 +4090,11 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
                     const res = await postJson("/api/mcp", { name, config });
                     if (res.ok) {
                         showToast(`Connector '${name}' connected successfully!`);
-                        closeModal(customModal);
+                        hideCustomConnector();
                         customForm.reset();
                         refreshMcpServersList();
                     } else {
-                        showToast(`Connection failed: ${res.error || 'Unknown error'}`);
+                        showToast(`Connection failed: ${res.error || "Unknown error"}`);
                     }
                 } catch (err) {
                     showToast(`Error: ${err.message}`);
@@ -3571,36 +4102,45 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
             });
         }
 
-        // Live Connector Search Filter
+        // Unified Search & Category Filter for Connectors
+        let activeConnectorCategory = "all";
         const connectorSearchInput = document.getElementById("connector-search-input");
-        if (connectorSearchInput) {
-            connectorSearchInput.addEventListener("input", (e) => {
-                const query = e.target.value.toLowerCase().trim();
-                document.querySelectorAll(".connector-card").forEach(card => {
-                    const text = card.textContent.toLowerCase();
-                    if (!query || text.includes(query)) {
-                        card.classList.remove("hidden");
-                    } else {
-                        card.classList.add("hidden");
-                    }
-                });
+        const connectedContainer = document.getElementById("connected-connectors-container");
+        const featuredSection = document.getElementById("featured-connectors-section");
+
+        const filterConnectorsView = () => {
+            const query = (connectorSearchInput?.value || "").toLowerCase().trim();
+            document.querySelectorAll(".connector-card").forEach(card => {
+                const text = card.textContent.toLowerCase();
+                const cardCat = card.getAttribute("data-category") || "";
+                const btn = card.querySelector(".connector-btn");
+                const isConnected = card.classList.contains("connected") || Boolean(btn && btn.classList.contains("connected"));
+
+                const matchesQuery = !query || text.includes(query);
+                const matchesCat =
+                    activeConnectorCategory === "all" ||
+                    (activeConnectorCategory === "connected" ? isConnected : cardCat === activeConnectorCategory);
+
+                card.classList.toggle("hidden", !(matchesQuery && matchesCat));
             });
+
+            if (connectedContainer && featuredSection) {
+                if (activeConnectorCategory === "connected") {
+                    connectedContainer.classList.remove("hidden");
+                }
+            }
+        };
+
+        if (connectorSearchInput) {
+            connectorSearchInput.addEventListener("input", filterConnectorsView);
         }
 
-        // Handle Category Pills Filtering
         document.querySelectorAll(".category-pill").forEach(pill => {
             pill.addEventListener("click", () => {
                 document.querySelectorAll(".category-pill").forEach(p => p.classList.remove("active"));
                 pill.classList.add("active");
-
-                const cat = pill.getAttribute("data-filter");
-                document.querySelectorAll(".connector-card").forEach(card => {
-                    if (cat === "all" || card.getAttribute("data-category") === cat) {
-                        card.classList.remove("hidden");
-                    } else {
-                        card.classList.add("hidden");
-                    }
-                });
+                activeConnectorCategory = pill.getAttribute("data-filter") || "all";
+                filterConnectorsView();
             });
         });
 
@@ -3625,7 +4165,6 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
                 showToast(`✨ ${name} connected successfully!`);
                 updateFeaturedConnectors(mcpServers);
 
-                // If Image AI or backend server required
                 if (provider === "image") {
                     postJson("/api/mcp", {
                         name: "wondrilla-image-generator",
@@ -3644,13 +4183,12 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
             }
         });
 
-        // Handle click on Featured App Connectors — ALL connectors open Authorization Popup window!
+        // Handle click on Featured App Connectors
         document.querySelectorAll(".connector-btn").forEach(btn => {
             btn.addEventListener("click", () => {
                 const app = btn.getAttribute("data-app");
                 const formattedName = appNames[app] || app.charAt(0).toUpperCase() + app.slice(1);
 
-                // If already connected, offer to disconnect
                 if (btn.textContent.includes("Connected") || btn.classList.contains("connected")) {
                     if (confirm(`Disconnect ${formattedName} from Wondrilla?`)) {
                         removeConnectedApp(app);
@@ -3661,12 +4199,9 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
                 }
 
                 activeApp = app;
-
-                // Show connecting animation on button
                 btn.textContent = "Connecting...";
                 btn.style.opacity = "0.7";
 
-                // Open Authorization Popup window
                 const popup = window.open(
                     `/auth/${app}`,
                     `wondrilla-connect-${app}`,
@@ -3674,10 +4209,17 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
                 );
 
                 if (!popup || popup.closed || typeof popup.closed === "undefined") {
-                    // If popup blocked, notify user and complete connection directly
                     saveConnectedApp(app);
                     showToast(`✨ ${formattedName} connected to Wondrilla!`);
                     updateFeaturedConnectors(mcpServers);
+                } else {
+                    const watcher = setInterval(() => {
+                        if (popup.closed) {
+                            clearInterval(watcher);
+                            btn.style.opacity = "1";
+                            updateFeaturedConnectors(mcpServers);
+                        }
+                    }, 500);
                 }
             });
         });
@@ -4130,6 +4672,19 @@ Do NOT wrap the response in markdown code blocks. Return only raw JSON.`;
 
         if (elements.messages) {
             elements.messages.addEventListener("click", (event) => {
+                const copyCodeBtn = event.target.closest(".copy-code-btn");
+                if (copyCodeBtn) {
+                    const codeEl = copyCodeBtn.closest(".code-block-wrap")?.querySelector("code");
+                    if (codeEl && navigator.clipboard) {
+                        navigator.clipboard.writeText(codeEl.textContent || "").then(() => {
+                            const prev = copyCodeBtn.textContent;
+                            copyCodeBtn.textContent = "Copied!";
+                            setTimeout(() => { copyCodeBtn.textContent = prev || "Copy code"; }, 1600);
+                        }).catch(() => showToast("Could not copy code"));
+                    }
+                    return;
+                }
+
                 const copyBtn = event.target.closest(".copy-content-btn");
                 if (copyBtn) {
                     const container = copyBtn.closest(".message-bubble, .compare-answer");
@@ -4140,6 +4695,41 @@ Do NOT wrap the response in markdown code blocks. Return only raw JSON.`;
                         }).catch(() => {
                             showToast("Could not copy response");
                         });
+                    }
+                    return;
+                }
+
+                const regenBtn = event.target.closest(".regenerate-content-btn");
+                if (regenBtn) {
+                    const msgNode = regenBtn.closest(".message");
+                    let prevUser = msgNode ? msgNode.previousElementSibling : null;
+                    while (prevUser && !prevUser.classList.contains("user")) {
+                        prevUser = prevUser.previousElementSibling;
+                    }
+                    const promptClone = prevUser?.querySelector(".message-bubble")?.cloneNode(true);
+                    promptClone?.querySelectorAll(".chat-attachment-card, .chat-attachment-image").forEach((el) => el.remove());
+                    const lastPrompt = promptClone?.textContent?.trim();
+                    if (lastPrompt) {
+                        if (msgNode) msgNode.remove();
+                        submitPrompt(lastPrompt);
+                    } else {
+                        showToast("Nothing to regenerate yet");
+                    }
+                    return;
+                }
+
+                const saveBtn = event.target.closest(".save-library-btn");
+                if (saveBtn) {
+                    const container = saveBtn.closest(".message-bubble, .compare-answer");
+                    const text = extractMessageSnippet(container);
+                    const modelName = container?.querySelector(".message-meta strong")?.textContent?.trim() || "Wondrilla";
+                    if (text) {
+                        saveLibraryBookmark({
+                            title: text.split("\n")[0].slice(0, 60),
+                            text,
+                            modelName
+                        });
+                        showToast("Saved response to Library");
                     }
                     return;
                 }
@@ -4294,17 +4884,16 @@ Do NOT wrap the response in markdown code blocks. Return only raw JSON.`;
         if (savedPlan) state.plan = savedPlan;
     } catch (e) {}
 
+    initUserId();
     loadHistory();
     renderModels();
     renderHistory();
     updateUsage();
     updatePlanUI();
+    setResponseStyle(state.responseStyle, false);
     bindEvents();
     autoResize();
     loadRuntimeStatus();
-    if (isUserLoggedIn()) {
-        syncUserAndHistory();
-    }
     initSupabaseAuth();
     initMcpUi();
     initMarketingHub();
